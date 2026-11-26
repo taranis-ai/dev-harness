@@ -1,0 +1,7 @@
+git_remotes:
+  - github.com/taranis-ai/taranis-ai
+base: origin/main
+context: >-
+  Taranis AI uses Python, Flask, SQLAlchemy, PostgreSQL, HTMX and RQ.
+  Respect existing architecture and repository instructions. Consider API,
+  worker and frontend interactions and database migration compatibility.
