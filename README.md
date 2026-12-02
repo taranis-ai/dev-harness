@@ -28,6 +28,20 @@ the base. Generic repositories default to `origin/main`. No changes are pushed
 or committed. The editable installation must retain this checkout because it
 loads configuration from it.
 
+## Review a GitHub pull request
+
+```sh
+harness review --repo ~/code/taranis-ai --pr 1325
+```
+
+The harness fetches the PR from GitHub `origin` and compares it with the local
+base ref from the project profile (`origin/master` for Taranis AI). Update that
+ref with `git fetch origin` when needed, or select another ref with `--base`.
+The PR runs in a detached worktree inside a unique report directory. If the
+worktree path already exists, setup stops with an error. The harness removes its
+worktree when the run exits and keeps the reports. If Git refuses cleanup, the
+harness prints the path so you can inspect it.
+
 ## Personal configuration
 
 Create `~/.config/dev-harness/config.yaml` (or use XDG_CONFIG_HOME):
@@ -36,12 +50,30 @@ Create `~/.config/dev-harness/config.yaml` (or use XDG_CONFIG_HOME):
 default_provider: codex
 timeout: 1800
 agents:
+  reviewer:
+    model: gpt-6.2-astra
   security: claude
 ```
 
-Remove the `agents` override if you only have one provider. CLI `--provider`
-overrides all roles. Reports live under `~/.local/state/dev-harness` (or
-`XDG_STATE_HOME`). Run from any terminal or IDE task.
+Each role can take a provider name or a mapping with `provider` and `model`.
+Omit `provider` to use `default_provider`, and omit `model` to use the provider
+CLI's configured model. If `--provider` switches a role to another provider,
+that role uses the new provider's default model. Codex access settings such as
+Daybreak are managed separately in Codex.
+
+Reports live under `~/.local/state/dev-harness` (or `XDG_STATE_HOME`). The
+combined report shows configured model overrides, and a failed role points to
+its individual report for details. Run from any terminal or IDE task.
+
+## Review reports
+
+Each reviewer writes a Markdown report. In `review.md`, findings from different
+reviewers with the same repository-relative file, line, and issue category are
+shown once. The combined entry uses the highest-severity version and links to
+each reviewer's evidence and recommendation. Findings with different locations
+or categories stay separate, as do ambiguous matches where a reviewer reports
+multiple findings with the same key. If a reviewer sends an unstructured
+response, the combined report includes its text under that reviewer's result.
 
 ## Repository profiles
 
@@ -68,25 +100,22 @@ shared and provider-independent.
 3. Run one review on a small real feature branch and inspect the individual and
    combined reports.
 4. Adjust the shared agent prompts and project context from that evidence.
-5. Only then add structured findings and a lead reviewer to consolidate them.
 
-Checkpointing, automated fix loops, worktree isolation and editor integrations
-can wait until the basic review workflow is useful and reliable.
+Checkpointing, automated fix loops and editor integrations can wait until the
+basic review workflow is useful and reliable.
 
 ## Scope and limitations
 
-The graph runs three independent reviewers and concatenates their reports; there
-is no AI deduplication, structured finding schema, checkpointing or automated
-fixing yet. Reviews include tracked staged, unstaged and branch changes relative
+The graph runs three independent reviewers and consolidates their findings
+locally. Reviews include tracked staged, unstaged and branch changes relative
 to the merge base, but not untracked files. Keep the checkout stable while a
 review runs.
 
-Large diffs may exceed OS argument limits; a later version should stream prompts
-through stdin. Codex requests a read-only sandbox. Claude restricts built-in
-tools, but this is not OS-level isolation, and local plugins, hooks or MCP
-configuration may affect behavior. Only use trusted repositories and agent
-configurations, and verify effective permissions before use. Source and private
-prompts may be transmitted to the selected provider. Existing subscription
-eligibility and limits apply. No API keys are managed by the harness. This
-prototype has not been tested with live agents. Do not treat its output as a
-merge gate.
+Prompts and diffs are streamed to providers through stdin. Codex requests a
+read-only sandbox. Claude restricts built-in tools, but this is not OS-level
+isolation, and local plugins, hooks or MCP configuration may affect behavior.
+Only use trusted repositories and agent configurations, and verify effective
+permissions before use. Source and private prompts may be transmitted to the
+selected provider. Existing subscription eligibility and limits apply. No API
+keys are managed by the harness. This prototype has not been tested with live
+agents. Do not treat its output as a merge gate.
