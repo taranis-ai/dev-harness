@@ -1,0 +1,51 @@
+import json
+import subprocess
+
+from harness.github import fetch_pr_diff_ranges, fetch_pr_discussion
+
+
+def test_fetch_pr_discussion_preserves_paginated_replies_and_thread_status(monkeypatch):
+    root = {'node_id': 'root', 'id': 42, 'path': 'story.py', 'original_line': 57, 'body': 'Check the lock order.'}
+    reply = {'node_id': 'reply', 'id': 43, 'in_reply_to_id': 42, 'body': 'Updated the caller to match.'}
+    pull = {
+        'headRefOid': 'abc123', 'title': 'Lock story rows', 'body': 'The reason for the change.',
+        'url': 'https://github.com/example/project/pull/123',
+        'reviewThreads': {'nodes': [
+            {'isResolved': True, 'isOutdated': True, 'comments': {'nodes': [{'id': 'root'}]}},
+        ]},
+    }
+    responses = {
+        'graphql': [{'data': {'repository': {'pullRequest': pull}}}],
+        'repos/example/project/issues/123/comments?per_page=100': [[{'body': 'Do we need a retry?'}]],
+        'repos/example/project/pulls/123/reviews?per_page=100': [[{'state': 'CHANGES_REQUESTED', 'body': 'See inline.'}]],
+        'repos/example/project/pulls/123/comments?per_page=100': [[root], [reply]],
+    }
+
+    def fake_run(args, **kwargs):
+        assert args[:2] == ['gh', 'api']
+        assert '--paginate' in args and '--slurp' in args
+        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(responses[args[2]]))
+
+    monkeypatch.setattr(subprocess, 'run', fake_run)
+
+    discussion = fetch_pr_discussion('example/project', 123)
+
+    assert discussion['head'] == 'abc123'
+    assert discussion['comments'][0]['body'] == 'Do we need a retry?'
+    assert discussion['reviews'][0]['state'] == 'CHANGES_REQUESTED'
+    root_comment, reply_comment = discussion['inline_comments']
+    assert root_comment['resolved'] and root_comment['outdated']
+    assert reply_comment['in_reply_to_id'] == root_comment['id']
+    assert reply_comment['body'] == 'Updated the caller to match.'
+
+
+def test_inline_ranges_use_reviewed_head_and_right_side_of_each_hunk(monkeypatch):
+    file = {'filename': 'new name.txt', 'status': 'renamed', 'blob_url': 'https://github.com/o/r/blob/abc/new%20name.txt',
+            'patch': '@@ -1 +2 @@\n-old\n+new\n@@ -12,2 +13,0 @@\n-first\n-second\n@@ -21 +22,2 @@\n context\n+new'}
+    pages = [[file], [
+        {**file, 'status': 'removed', 'filename': 'deleted'},
+        {**file, 'blob_url': 'https://github.com/o/r/blob/later/changed', 'filename': 'changed'},
+        {k: v for k, v in file.items() if k != 'patch'},
+    ]]
+    monkeypatch.setattr('harness.github.github_pages', lambda endpoint: pages)
+    assert fetch_pr_diff_ranges('o/r', 1, 'abc') == {'new name.txt': [(2, 2), (22, 23)]}

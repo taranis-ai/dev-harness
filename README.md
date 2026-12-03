@@ -30,6 +30,8 @@ loads configuration from it.
 
 ## Review a GitHub pull request
 
+Install GitHub CLI (`gh`) and authenticate with `gh auth login --hostname github.com`.
+
 ```sh
 harness review --repo ~/code/taranis-ai --pr 1325
 ```
@@ -41,6 +43,12 @@ The PR runs in a detached worktree inside a unique report directory. If the
 worktree path already exists, setup stops with an error. The harness removes its
 worktree when the run exits and keeps the reports. If Git refuses cleanup, the
 harness prints the path so you can inspect it.
+
+Every PR reviewer receives the description, conversation, review submissions,
+and inline comments and replies. The discussion includes each thread's resolved
+and outdated status and is saved alongside the reports as `pr-discussion.json`.
+Reviewers check earlier feedback against the current code. The run stops if
+the discussion cannot be loaded or the fetched PR head has changed.
 
 ## Personal configuration
 
@@ -74,6 +82,19 @@ each reviewer's evidence and recommendation. Findings with different locations
 or categories stay separate, as do ambiguous matches where a reviewer reports
 multiple findings with the same key. If a reviewer sends an unstructured
 response, the combined report includes its text under that reviewer's result.
+
+For PR reviews, open `github-inline.md` when the CLI prints its path. Follow
+each location link to **Files changed**, click the **+** on that line, and paste
+the comment beneath the link. Add the comments to a pending review so coworkers
+can resolve each thread independently. Paste any **Review body** section into
+the review summary when submitting. The harness writes this draft when at least
+one finding matches a right-side line in GitHub's diff for the reviewed head.
+
+`github-review.md` contains all deduplicated findings as a single pasteable
+review and links to the source lines at the reviewed commit.
+Keep `review.md` for local references, reviewer summaries, and diagnostics.
+The harness writes a draft when there are structured findings or when every
+reviewer confirms an empty findings list.
 
 ## Repository profiles
 
@@ -115,7 +136,7 @@ Prompts and diffs are streamed to providers through stdin. Codex requests a
 read-only sandbox. Claude restricts built-in tools, but this is not OS-level
 isolation, and local plugins, hooks or MCP configuration may affect behavior.
 Only use trusted repositories and agent configurations, and verify effective
-permissions before use. Source and private prompts may be transmitted to the
-selected provider. Existing subscription eligibility and limits apply. No API
-keys are managed by the harness. This prototype has not been tested with live
-agents. Do not treat its output as a merge gate.
+permissions before use. Source, PR discussion and private prompts may be
+transmitted to the selected provider. Existing subscription eligibility and
+limits apply. No API keys are managed by the harness. Do not treat its output
+as a merge gate.
