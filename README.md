@@ -50,6 +50,41 @@ and outdated status and is saved alongside the reports as `pr-discussion.json`.
 Reviewers check earlier feedback against the current code. The run stops if
 the discussion cannot be loaded or the fetched PR head has changed.
 
+## Resume a review or follow up after fixes
+
+Each review prints a run ID before starting the providers. If a reviewer fails
+or the process stops, you can resume from any directory.
+
+```sh
+harness resume <run-id>
+```
+
+The harness saves each completed role immediately. Resume retries failed or
+unfinished roles and rebuilds the combined report in the same directory.
+It compares the current HEAD, tracked diff, review prompts, PR discussion, and
+effective harness provider/model choices with the saved inputs before reusing a
+result. If an interrupted PR run leaves a worktree behind, resume uses a fresh
+checkout and preserves the earlier worktree for inspection. A follow-up
+reviews changes made since the saved run.
+
+```sh
+harness review --follow-up <run-id>
+```
+
+A follow-up runs a fresh review against the original repository and base.
+For a PR it fetches the latest pushed head and discussion. For a local checkout
+it includes tracked uncommitted edits. Each previous structured finding goes to
+one reviewer for an evidence-backed assessment. Open `review.md` to see which
+findings are addressed, still open, or unverified, followed by new findings.
+A further follow-up carries open and unverified findings forward. The earlier
+run keeps its reports. Both commands run without questions.
+
+Each run directory holds its input fingerprint in `checkpoint.sqlite3` and
+the role results in `checkpoints/`. A follow-up can use the completed portion of
+an interrupted run. Earlier Markdown-only runs lack the saved inputs and
+structured results these commands require. Start a fresh review to establish a
+checkpoint for that branch or PR.
+
 ## Personal configuration
 
 Create `~/.config/dev-harness/config.yaml` (or use XDG_CONFIG_HOME):
@@ -122,8 +157,7 @@ shared and provider-independent.
    combined reports.
 4. Adjust the shared agent prompts and project context from that evidence.
 
-Checkpointing, automated fix loops and editor integrations can wait until the
-basic review workflow is useful and reliable.
+Automated fix loops and editor integrations are future work.
 
 ## Scope and limitations
 

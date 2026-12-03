@@ -35,6 +35,8 @@ agents:
     def fake_git(cwd, *args):
         if args[:2] == ('rev-parse', '--show-toplevel'):
             return str(repo)
+        if args == ('rev-parse', 'HEAD'):
+            return 'def456'
         if args[0] == 'merge-base':
             return 'abc123'
         if args[0] == 'diff':
@@ -237,6 +239,38 @@ sys.exit({provider_exit})
     assert git(repo, 'rev-parse', 'FETCH_HEAD') == fetch_head
     assert git(repo, 'branch', '--show-current') == 'main'
     assert (repo / filename).read_text() == 'local edit\n'
+
+    if not provider_exit and not leave_file:
+        resumed = CliRunner().invoke(cli.app, ['resume', run_dir.name])
+        assert resumed.exit_code == 0 and 'started' not in resumed.output
+        discussion['comments'].append({'body': 'The author has updated their explanation.'})
+        stale = CliRunner().invoke(cli.app, ['resume', run_dir.name])
+        assert stale.exit_code == 1 and f'harness review --follow-up {run_dir.name}' in stale.output
+        assert 'updated their explanation' not in (run_dir / 'pr-discussion.json').read_text()
+
+        git(remote, 'switch', 'proposed')
+        (remote / filename).write_text('Restored header\n')
+        git(remote, 'commit', '-am', 'Restore header')
+        git(remote, 'update-ref', 'refs/pull/123/head', 'HEAD')
+        discussion['head'] = git(remote, 'rev-parse', 'HEAD')
+        follow_up_provider = '''
+import json, sys
+prompt = sys.stdin.read()
+assert '+Restored header' in prompt and 'updated their explanation' in prompt
+reply = {'summary': 'Rechecked the PR.', 'findings': []}
+if 'Check each numbered previous finding' in prompt:
+    assert 'Preserve the expected header' in prompt and 'Update the reader' in prompt
+    reply['assessments'] = [{'number': i, 'status': 'addressed', 'evidence': 'The header was restored.'} for i in (1, 2)]
+print(json.dumps(reply))
+'''
+        monkeypatch.setattr(cli, 'command', lambda provider, model: [sys.executable, '-c', follow_up_provider])
+        follow_up = CliRunner().invoke(cli.app, ['review', '--follow-up', run_dir.name])
+        assert follow_up.exit_code == 0, follow_up.output
+        child, = set(state.iterdir()) - {run_dir}
+        assert (child / 'review.md').read_text().count('**Addressed**') == 2
+        assert json.loads((child / 'pr-discussion.json').read_text())['head'] == discussion['head']
+        assert json.loads((run_dir / 'pr-discussion.json').read_text())['head'] == pr_head
+        assert not (child / 'worktree').exists()
 
 
 def test_pr_review_stops_when_discussion_is_unavailable(monkeypatch, tmp_path):
