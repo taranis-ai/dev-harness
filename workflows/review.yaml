@@ -2,3 +2,6 @@ agents:
   - reviewer
   - security
   - tester
+optional_agents:
+  - database-concurrency
+  - api-compatibility

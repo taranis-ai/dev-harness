@@ -1,1 +1,1 @@
-Review authorization, injection, SSRF, untrusted inputs, secrets and unsafe dependencies. Report concrete evidence, severity, file, line and remediation.
+Review the changed source for authorization gaps, injection, SSRF, unsafe handling of secrets and dependency risks. Trace untrusted data to the affected operation using read-only source inspection. Report the file, line, evidence, impact and remediation.

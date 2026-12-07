@@ -185,7 +185,7 @@ sys.exit({provider_exit})
     monkeypatch.setattr(cli, 'STATE', state)
     monkeypatch.setattr(cli, 'fetch_pr_discussion', fake_discussion)
     monkeypatch.setattr(cli, 'fetch_pr_diff_ranges', lambda repository, pr, head: {filename: [(1, 1)]})
-    monkeypatch.setattr(cli, 'command', lambda provider, model: [sys.executable, '-c', provider_script])
+    monkeypatch.setattr(cli, 'command', lambda provider, model, daybreak: [sys.executable, '-c', provider_script])
 
     result = CliRunner().invoke(cli.app, ['review', '--repo', str(repo), '--pr', '123'])
 
@@ -263,7 +263,7 @@ if 'Check each numbered previous finding' in prompt:
     reply['assessments'] = [{'number': i, 'status': 'addressed', 'evidence': 'The header was restored.'} for i in (1, 2)]
 print(json.dumps(reply))
 '''
-        monkeypatch.setattr(cli, 'command', lambda provider, model: [sys.executable, '-c', follow_up_provider])
+        monkeypatch.setattr(cli, 'command', lambda provider, model, daybreak: [sys.executable, '-c', follow_up_provider])
         follow_up = CliRunner().invoke(cli.app, ['review', '--follow-up', run_dir.name])
         assert follow_up.exit_code == 0, follow_up.output
         child, = set(state.iterdir()) - {run_dir}
@@ -308,3 +308,68 @@ def test_pr_checkout_refuses_existing_worktree(tmp_path, capsys):
 
     assert worktree.is_dir()
     assert f'Review worktree path already exists: {worktree}' in capsys.readouterr().err
+
+
+def test_taranis_review_selects_specialists_and_isolates_daybreak(monkeypatch, tmp_path):
+    repo = tmp_path / 'repo'
+    cli.git(tmp_path, 'init', '-b', 'main', str(repo))
+    cli.git(repo, 'remote', 'add', 'origin', 'https://github.com/taranis-ai/taranis-ai.git')
+    readme = repo / 'README.md'
+    model = repo / 'src/core/core/model/story.py'
+    client = repo / 'src/frontend/frontend/core_api.py'
+    for path in (readme, model, client):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('base\n')
+    cli.git(repo, 'add', '.')
+    cli.git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'Base')
+    config = tmp_path / 'config'
+    config.mkdir()
+    (config / 'config.yaml').write_text('agents:\n  security: {provider: codex, model: gpt-5.6-sol, daybreak: true}\n')
+    monkeypatch.setattr(cli, 'CONFIG', config)
+    monkeypatch.setattr(cli, 'STATE', tmp_path / 'state')
+    roles_by_prompt = {p.read_text().splitlines()[0]: p.stem for p in (cli.ROOT/'agents').glob('*.md')}
+    real_run = subprocess.run
+    commands = {}
+
+    def record_provider(args, **kwargs):
+        if args[0] not in ('codex', 'claude'):
+            return real_run(args, **kwargs)
+        role = roles_by_prompt[kwargs['input'].splitlines()[0]]
+        commands[role] = args
+        return subprocess.CompletedProcess(args, 0, stdout='{"summary":"Reviewed.","findings":[]}', stderr='')
+
+    monkeypatch.setattr(subprocess, 'run', record_provider)
+    options = ['review', '--repo', str(repo), '--base', 'main']
+    readme.write_text('updated documentation\n')
+    result = CliRunner().invoke(cli.app, options)
+    assert result.exit_code == 0, result.output
+    assert set(commands) == {'reviewer', 'tester', 'security'}
+    _, profile = cli.detect(repo)
+    assert 'api-compatibility' in cli.review_roles(repo, 'main', profile, {'api-compatibility'})
+
+    model.unlink()
+    cli.git(repo, 'add', '-u')
+    assert set(cli.review_roles(repo, 'main', profile, {})) == {*commands, 'database-concurrency'}
+    client.write_text('changed client\n')
+    commands.clear()
+    result = CliRunner().invoke(cli.app, options)
+    assert result.exit_code == 0, result.output
+    assert set(commands) == {'reviewer', 'tester', 'security', 'database-concurrency', 'api-compatibility'}
+    for role, args in commands.items():
+        assert args[args.index('--cyber-access-program') + 1] == ('daybreak_blue' if role == 'security' else 'standard')
+        assert ('--model=gpt-5.6-sol' in args) == (role == 'security')
+        assert args[args.index('--sandbox') + 1] == 'read-only'
+    assert 'security: started (codex, model gpt-5.6-sol, Daybreak Blue)' in result.output
+
+    commands.clear()
+    result = CliRunner().invoke(cli.app, [*options, '--provider', 'claude'])
+    assert result.exit_code == 0, result.output
+    for args in commands.values():
+        assert args[0] == 'claude'
+        assert '--cyber-access-program' not in args and '--model=gpt-5.6-sol' not in args
+
+
+@pytest.mark.parametrize(('role', 'provider'), [('reviewer', 'codex'), ('security', 'claude')])
+def test_daybreak_is_reserved_for_codex_security(role, provider):
+    with pytest.raises(ValueError, match='Daybreak Blue requires the security role with the Codex provider'):
+        cli.Settings.model_validate({'default_provider': provider, 'agents': {role: {'daybreak': True}}})

@@ -1,0 +1,1 @@
+Review database migrations, transactions and concurrent writes. Trace changes through callers that touch the same rows, including workers and retries. For a locking or data-integrity finding, identify the operations, their order, and the resulting failure. For migrations, check existing data and compatibility during rollout. Cite the changed line and recommend a concrete fix.

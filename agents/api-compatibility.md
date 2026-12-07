@@ -1,0 +1,1 @@
+Review changes to request and response contracts. Compare the implementation with its published schema and actual consumers, including workers, frontend views and HTMX templates. Check field names and types, defaults, status codes and error bodies. For each incompatibility, identify the affected caller, describe the observable change, and recommend a compatible fix.

@@ -62,7 +62,7 @@ harness resume <run-id>
 The harness saves each completed role immediately. Resume retries failed or
 unfinished roles and rebuilds the combined report in the same directory.
 It compares the current HEAD, tracked diff, review prompts, PR discussion, and
-effective harness provider/model choices with the saved inputs before reusing a
+each role's provider, model and access mode with the saved inputs before reusing a
 result. If an interrupted PR run leaves a worktree behind, resume uses a fresh
 checkout and preserves the earlier worktree for inspection. A follow-up
 reviews changes made since the saved run.
@@ -95,14 +95,19 @@ timeout: 1800
 agents:
   reviewer:
     model: gpt-6.2-astra
-  security: claude
+  security:
+    provider: codex
+    model: gpt-5.6-sol
+    daybreak: true
 ```
 
 Each role can take a provider name or a mapping with `provider` and `model`.
 Omit `provider` to use `default_provider`, and omit `model` to use the provider
-CLI's configured model. If `--provider` switches a role to another provider,
-that role uses the new provider's default model. Codex access settings such as
-Daybreak are managed separately in Codex.
+CLI's configured model. Set `daybreak: true` on the Codex `security` role to
+request Daybreak Blue using your existing account access. Every other Codex
+reviewer explicitly requests standard access. Switching a role to another
+provider with `--provider` selects that provider's default model. A switch
+to Codex uses standard access.
 
 Reports live under `~/.local/state/dev-harness` (or `XDG_STATE_HOME`). The
 combined report shows configured model overrides, and a failed role points to
@@ -134,8 +139,8 @@ reviewer confirms an empty findings list.
 ## Repository profiles
 
 Profiles under `projects/` select repository-specific context from normalized
-Git remote URLs. Configure only facts that improve every review: the canonical
-remote, base branch and short architectural context.
+Git remote URLs. They define the canonical remote, base branch, architectural
+context and the paths that activate specialist reviewers.
 
 ```yaml
 git_remotes:
@@ -145,9 +150,13 @@ context: >-
   Describe the stack and the cross-cutting constraints reviewers must know.
 ```
 
-Repositories without a matching profile use the generic defaults. Agent prompts
-live under `agents/`; `workflows/review.yaml` selects which ones run. Keep both
-shared and provider-independent.
+Agent prompts live under `agents/`. The shared workflow in `workflows/review.yaml`
+lists the roles that run on every review under `agents` and the specialists
+under `optional_agents`. A project opts into a specialist by listing its Git
+pathspecs under `review_paths`. Taranis runs `database-concurrency` for
+changes to persistence and worker write paths, and `api-compatibility` for
+changes to APIs, shared schemas, and worker or frontend consumers. A specialist
+also runs when a follow-up needs it to reassess an earlier finding.
 
 ## Next steps
 
@@ -161,7 +170,7 @@ Automated fix loops and editor integrations are future work.
 
 ## Scope and limitations
 
-The graph runs three independent reviewers and consolidates their findings
+The graph runs the selected reviewers in parallel and consolidates their findings
 locally. Reviews include tracked staged, unstaged and branch changes relative
 to the merge base, but not untracked files. Keep the checkout stable while a
 review runs.

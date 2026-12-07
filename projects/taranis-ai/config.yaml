@@ -5,3 +5,24 @@ context: >-
   Taranis AI uses Python, Flask, SQLAlchemy, PostgreSQL, HTMX and RQ.
   Respect existing architecture and repository instructions. Consider API,
   worker and frontend interactions and database migration compatibility.
+review_paths:
+  database-concurrency:
+    - src/core/core/model/
+    - src/core/core/service/
+    - src/core/core/sql/
+    - src/core/core/managers/db_manager.py
+    - src/core/migrations/
+    - src/core/core/api/worker.py
+    - src/worker/worker/core_api.py
+    - src/worker/worker/tasks.py
+    - ':(glob)src/worker/worker/**/*_tasks.py'
+  api-compatibility:
+    - src/core/core/api/
+    - src/core/core/static/openapi*.yaml
+    - src/models/models/
+    - src/worker/worker/core_api.py
+    - src/worker/worker/bot_api.py
+    - src/frontend/frontend/core_api.py
+    - src/frontend/frontend/router/
+    - src/frontend/frontend/views/
+    - src/frontend/frontend/templates/
