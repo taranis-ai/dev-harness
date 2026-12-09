@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import sqlite3
 import subprocess
 import shutil
@@ -9,6 +10,7 @@ import tempfile
 import operator
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from html import escape
 from pathlib import Path
 from typing import Annotated, TypedDict
 import typer
@@ -22,7 +24,7 @@ from harness.checkpoints import (
 from harness.github import fetch_pr_diff_ranges, fetch_pr_discussion
 from harness.reports import (
     ReviewerResult, parse_review, render_combined_report, render_follow_up, render_github_review,
-    render_inline_review, render_review, review_format,
+    inline_review_drafts, render_review, review_format,
 )
 
 app = typer.Typer(no_args_is_help=True)
@@ -89,7 +91,7 @@ def command(provider, model=None, daybreak=False):
 
 @app.command()
 def doctor():
-    for name in ('git', 'gh', 'codex', 'claude'):
+    for name in ('git', 'gh', 'codex', 'claude', 'notify-send'):
         typer.echo(f'{name}: {shutil.which(name) or "not installed"}')
     typer.echo(f'Configuration: {CONFIG}')
     typer.echo(f'State: {STATE}')
@@ -163,6 +165,10 @@ def review(
     provider: str = '',
     base: str = '',
     pr: Annotated[int | None, typer.Option(min=1, help='Review this GitHub PR from origin.')] = None,
+    agents: Annotated[list[str] | None, typer.Option(
+        '--agent', metavar='ROLE',
+        help='Run reviewer plus the named roles (repeatable). Default: reviewer, security, and path-matched specialists.',
+    )] = None,
     follow_up: Annotated[str | None, typer.Option(help='Review current changes against findings from this run.')] = None,
 ):
     if follow_up is not None:
@@ -176,28 +182,44 @@ def review(
             raise typer.BadParameter(str(exc)) from exc
         run = checkpoint.run.model_copy(update={
             'parent': follow_up, 'previous': previous, 'provider': provider or checkpoint.run.provider,
+            'agents': agents or [],
         })
     else:
         cwd = Path(git(repo or Path('.'), 'rev-parse', '--show-toplevel'))
-        run = ReviewRun(repo=cwd, base=base, provider=provider, pr=pr)
+        run = ReviewRun(repo=cwd, base=base, provider=provider, pr=pr, agents=agents or [])
     execute_run(run)
+
+
+def workflow_roles(workflow):
+    return list(dict.fromkeys(['reviewer', *workflow['agents'], *workflow.get('optional_agents', [])]))
 
 
 def execute_run(run, directory=None, resume_from=None):
     try:
+        workflow = load(ROOT/'workflows/review.yaml')
+        available = workflow_roles(workflow)
+        unknown = sorted(set(run.agents).difference(available))
+        if unknown and not resume_from:
+            raise typer.BadParameter(
+                f'Unknown agent: {", ".join(unknown)}. Choose from: {", ".join(available)}.', param_hint='--agent',
+            )
         _, profile = detect(run.repo)
         settings = Settings.model_validate(load(CONFIG/'config.yaml'))
         run.base = run.base or profile.get('base', 'origin/main')
         if run.pr is None:
-            run_review(run.repo, run, settings, profile, directory, resume_from=resume_from)
+            complete, draft_command = run_review(run.repo, run, settings, profile, workflow, directory, resume_from=resume_from)
         else:
-            review_pull_request(run, settings, profile, directory, resume_from)
+            complete, draft_command = review_pull_request(run, settings, profile, workflow, directory, resume_from)
+        if draft_command:
+            typer.echo(f'Create a pending GitHub review:\n{draft_command}')
+        if not complete:
+            raise typer.Exit(1)
     except (OSError, sqlite3.Error, ValueError, subprocess.CalledProcessError) as exc:
         typer.echo(f'Could not run review: {exc}', err=True)
         raise typer.Exit(1) from exc
 
 
-def review_pull_request(run, settings, profile, directory, resume_from):
+def review_pull_request(run, settings, profile, workflow, directory, resume_from):
     cwd = run.repo
     pr = run.pr
     try:
@@ -242,8 +264,8 @@ def review_pull_request(run, settings, profile, directory, resume_from):
                     diff_ranges = fetch_pr_diff_ranges(github_remote[1], pr, head)
                 except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
                     typer.echo(f'Could not load inline comment locations: {exc}. Continuing with the review body.', err=True)
-            run_review(
-                worktree, run, settings, profile, run_dir, resume_from=resume_from,
+            return run_review(
+                worktree, run, settings, profile, workflow, run_dir, resume_from=resume_from,
                 discussion_json=discussion_json, github_blob_url=github_blob_url,
                 pr_url=discussion['url'], diff_ranges=diff_ranges,
             )
@@ -265,40 +287,43 @@ def role_provider(role, override, settings):
     return configured, agent.model, agent.daybreak
 
 
-def review_roles(cwd, merge_base, profile, roles_with_findings):
-    workflow = load(ROOT/'workflows/review.yaml')
-    roles = workflow['agents']
-    if not roles:
-        raise ValueError('The review workflow needs at least one reviewer.')
-    paths_by_role = TypeAdapter(dict[str, Annotated[list[str], Field(min_length=1)]]).validate_python(
-        profile.get('review_paths', {})
-    )
-    for role in workflow.get('optional_agents', []):
-        if role in roles or role not in paths_by_role:
-            continue
-        # A reverted change still needs its previous findings checked by the specialist.
-        if role in roles_with_findings or git(
-            cwd, '-c', 'core.quotePath=true', 'diff', '--name-only', '--no-renames', merge_base, '--', *paths_by_role[role],
-        ):
-            roles.append(role)
-    return roles
+def review_roles(cwd, merge_base, profile, workflow, requested, required):
+    selected = {'reviewer', *required}
+    selected.update(requested or workflow['agents'])
+    if not requested:
+        paths_by_role = TypeAdapter(dict[str, Annotated[list[str], Field(min_length=1)]]).validate_python(
+            profile.get('review_paths', {})
+        )
+        for role in workflow.get('optional_agents', []):
+            if role in selected or role not in paths_by_role:
+                continue
+            if git(
+                cwd, '-c', 'core.quotePath=true', 'diff', '--name-only', '--no-renames', merge_base, '--', *paths_by_role[role],
+            ):
+                selected.add(role)
+    return [role for role in workflow_roles(workflow) if role in selected]
 
 
-def run_review(cwd, run, settings, profile, run_dir=None, *, resume_from=None, discussion_json='',
-               github_blob_url='', pr_url='', diff_ranges=None):
+def run_review(cwd, run, settings, profile, workflow, run_dir=None, *, resume_from=None, discussion_json='',
+               github_blob_url='', pr_url='', diff_ranges=None) -> tuple[bool, str | None]:
     merge_base = git(cwd, 'merge-base', run.base, 'HEAD')
     diff = git(cwd, 'diff', '--full-index', '--no-ext-diff', merge_base, '--')
     if not diff and not resume_from and not run.parent:
         typer.echo('No tracked changes to review.')
-        return
-    roles = review_roles(cwd, merge_base, profile, run.previous)
+        return True, None
+    required = set(run.previous)
+    if resume_from and not run.agents:
+        # Checkpoints predating --agent used tester by default.
+        required.add('tester')
+    roles = review_roles(cwd, merge_base, profile, workflow, run.agents, required)
+    run.agents = roles
     context = profile.get('context', '')
     if run_dir is None:
         run_dir = create_run_dir()
     # When a workflow drops a role, another reviewer still needs to check its findings.
     for role in list(run.previous):
         if role not in roles:
-            run.previous.setdefault(roles[0], []).extend(run.previous.pop(role))
+            run.previous.setdefault('reviewer', []).extend(run.previous.pop(role))
     discussion_prompt = ''
     if discussion_json:
         discussion_prompt = (
@@ -351,10 +376,28 @@ def run_review(cwd, run, settings, profile, run_dir=None, *, resume_from=None, d
                 graph.add_edge(START, role)
                 graph.add_edge(role, END)
             reports.extend(graph.compile().invoke({'reports': []})['reports'])
-        write_reports(run, run_dir, reports, github_blob_url, pr_url, diff_ranges)
-        if not all(result.ok for result in reports):
+        draft_command = write_reports(run, run_dir, reports, github_blob_url, pr_url, diff_ranges)
+        complete = all(result.ok for result in reports)
+        if pending:
+            notify_review_finished(run, run_dir / 'review.md', complete)
+        if not complete:
             typer.echo(f'Retry unfinished reviewers with: harness resume {run_dir.name}')
-            raise typer.Exit(1)
+        return complete, draft_command
+
+
+def notify_review_finished(run, report_path, complete):
+    if not any(os.environ.get(key) for key in ('DBUS_SESSION_BUS_ADDRESS', 'DISPLAY', 'WAYLAND_DISPLAY')):
+        return
+    subject = run.repo.name + (f' PR #{run.pr}' if run.pr else '')
+    title = f'Review {"finished" if complete else "incomplete"} — {subject}'
+    try:
+        subprocess.run(
+            ['notify-send', '--app-name=Dev Harness', '--', title, escape(str(report_path))],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True, timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        detail = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else str(exc)
+        typer.echo(f'Could not send desktop notification: {detail}', err=True)
 
 
 def run_role(role, provider, prompt, cwd, timeout, run_dir, github_blob_url, previous_count):
@@ -396,18 +439,37 @@ def write_reports(run, run_dir, reports, github_blob_url, pr_url, diff_ranges):
         combined_report = '[GitHub discussion used for this review](pr-discussion.json)\n\n' + combined_report
     (run_dir/'review.md').write_text(combined_report)
     typer.echo(f'Report: {run_dir / "review.md"}')
-    if github_blob_url and (github_review := render_github_review(reports, github_blob_url=github_blob_url)) is not None:
-        draft_path = run_dir / 'github-review.md'
+    if not pr_url:
+        return
+    draft_path = run_dir / 'github-review.md'
+    github_review = render_github_review(reports, github_blob_url=github_blob_url)
+    if github_review is not None:
         draft_path.write_text(github_review, encoding='utf-8')
         typer.echo(f'GitHub draft: {draft_path}')
-        if diff_ranges and (inline_review := render_inline_review(
-            reports, pr_url=pr_url, github_blob_url=github_blob_url, diff_ranges=diff_ranges,
-        )):
-            inline_path = run_dir / 'github-inline.md'
-            inline_path.write_text(inline_review, encoding='utf-8')
-            typer.echo(f'GitHub inline comments: {inline_path}')
-        else:
-            (run_dir / 'github-inline.md').unlink(missing_ok=True)
-    elif pr_url:
-        (run_dir / 'github-review.md').unlink(missing_ok=True)
-        (run_dir / 'github-inline.md').unlink(missing_ok=True)
+    else:
+        draft_path.unlink(missing_ok=True)
+    return write_inline_review(run_dir, reports, pr_url, github_blob_url, diff_ranges)
+
+
+def write_inline_review(run_dir, reports, pr_url, github_blob_url, diff_ranges):
+    inline_path = run_dir / 'github-inline.md'
+    payload_path = run_dir / 'github-inline.json'
+    drafts = inline_review_drafts(reports, pr_url=pr_url, github_blob_url=github_blob_url, diff_ranges=diff_ranges or {})
+    if not drafts:
+        inline_path.unlink(missing_ok=True)
+        payload_path.unlink(missing_ok=True)
+        return
+    markdown, payload = drafts
+    payload_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    repository, number = pr_url.removeprefix('https://github.com/').rsplit('/pull/', 1)
+    draft_command = shlex.join([
+        'gh', 'api', '--hostname', 'github.com', '--method', 'POST',
+        f'repos/{repository}/pulls/{number}/reviews', '--input', str(payload_path),
+    ])
+    inline_path.write_text(
+        '# Create a pending GitHub review\n\nPaste this command in your terminal to create the line comments together. '
+        'Inspect and submit them from **Files changed** when ready.\n\n'
+        f'```sh\n{draft_command}\n```\n\n{markdown}', encoding='utf-8',
+    )
+    typer.echo(f'GitHub inline comments: {inline_path}')
+    return draft_command

@@ -28,6 +28,23 @@ the base. Generic repositories default to `origin/main`. No changes are pushed
 or committed. The editable installation must retain this checkout because it
 loads configuration from it.
 
+## Choose review agents
+
+By default, `harness review` runs `reviewer` and `security`. For Taranis AI,
+changes to database or worker write paths also select `database-concurrency`.
+Changes to APIs, shared schemas, or their consumers select `api-compatibility`.
+Use `tester` when you want a dedicated review of coverage and edge cases.
+
+Use `--agent ROLE` to choose the lineup for a local or PR review. The harness
+always includes `reviewer`. Once you name a role, the other defaults and path
+rules are skipped. Repeat the option for each role you want.
+
+```sh
+harness review --agent reviewer                  # reviewer alone
+harness review --agent security --agent tester   # reviewer, security, and tester
+harness review --pr 1325 --agent api-compatibility
+```
+
 ## Review a GitHub pull request
 
 Install GitHub CLI (`gh`) and authenticate with `gh auth login --hostname github.com`.
@@ -59,8 +76,8 @@ or the process stops, you can resume from any directory.
 harness resume <run-id>
 ```
 
-The harness saves each completed role immediately. Resume retries failed or
-unfinished roles and rebuilds the combined report in the same directory.
+The harness saves the selected roles and each completed result. Resume retries
+failed or unfinished roles and rebuilds the combined report in the same directory.
 It compares the current HEAD, tracked diff, review prompts, PR discussion, and
 each role's provider, model and access mode with the saved inputs before reusing a
 result. If an interrupted PR run leaves a worktree behind, resume uses a fresh
@@ -73,9 +90,13 @@ harness review --follow-up <run-id>
 
 A follow-up runs a fresh review against the original repository and base.
 For a PR it fetches the latest pushed head and discussion. For a local checkout
-it includes tracked uncommitted edits. Each previous structured finding goes to
-one reviewer for an evidence-backed assessment. Open `review.md` to see which
-findings are addressed, still open, or unverified, followed by new findings.
+it includes tracked uncommitted edits. Without `--agent`, a follow-up uses the
+defaults and path rules for the current diff. You can choose a fresh lineup
+with `harness review --follow-up <run-id> --agent ROLE`. Either way, any role
+with an outstanding finding also runs, even if its changed file was reverted.
+If that role has been removed from the workflow, `reviewer` takes over its
+findings. Open `review.md` to see which findings are addressed, still open,
+or unverified, followed by new findings.
 A further follow-up carries open and unverified findings forward. The earlier
 run keeps its reports. Both commands run without questions.
 
@@ -113,6 +134,12 @@ Reports live under `~/.local/state/dev-harness` (or `XDG_STATE_HOME`). The
 combined report shows configured model overrides, and a failed role points to
 its individual report for details. Run from any terminal or IDE task.
 
+On a Linux desktop, the harness uses `notify-send` to show one notification
+after it saves the report for a review, follow-up, or retry. It names the
+repository and PR, gives the report path, and indicates if a reviewer failed.
+`harness doctor` shows whether `notify-send` is installed. A review running
+without a desktop session still writes its report and prints the path.
+
 ## Review reports
 
 Each reviewer writes a Markdown report. In `review.md`, findings from different
@@ -123,12 +150,22 @@ or categories stay separate, as do ambiguous matches where a reviewer reports
 multiple findings with the same key. If a reviewer sends an unstructured
 response, the combined report includes its text under that reviewer's result.
 
-For PR reviews, open `github-inline.md` when the CLI prints its path. Follow
-each location link to **Files changed**, click the **+** on that line, and paste
-the comment beneath the link. Add the comments to a pending review so coworkers
-can resolve each thread independently. Paste any **Review body** section into
-the review summary when submitting. The harness writes this draft when at least
-one finding matches a right-side line in GitHub's diff for the reviewed head.
+For a PR with findings on lines in the diff, the harness writes
+`github-inline.md` for reading and `github-inline.json` for creating a pending
+GitHub review. To get a separate, resolvable thread for each inline finding:
+
+1. Inspect the findings in the Markdown draft. The file links open the exact
+   reviewed lines and **Open PR diff** opens the current comparison.
+2. Copy the `gh api` command from the last line of the terminal output and run
+   it. The same command is at the top of `github-inline.md`. It uploads
+   the JSON as a pending review on the reviewed commit. Findings outside the
+   diff go in the review summary.
+3. Open **Files changed** on GitHub, inspect or edit the pending comments, and
+   submit the review when ready.
+
+Pasting the whole Markdown draft into GitHub's review summary creates a single
+body comment. To add threads manually, use **Open PR diff** and click **+**
+beside each line.
 
 `github-review.md` contains all deduplicated findings as a single pasteable
 review and links to the source lines at the reviewed commit.
@@ -151,12 +188,10 @@ context: >-
 ```
 
 Agent prompts live under `agents/`. The shared workflow in `workflows/review.yaml`
-lists the roles that run on every review under `agents` and the specialists
-under `optional_agents`. A project opts into a specialist by listing its Git
-pathspecs under `review_paths`. Taranis runs `database-concurrency` for
-changes to persistence and worker write paths, and `api-compatibility` for
-changes to APIs, shared schemas, and worker or frontend consumers. A specialist
-also runs when a follow-up needs it to reassess an earlier finding.
+lists the default roles under `agents` and additional roles under
+`optional_agents`. To select an optional role automatically, list its Git
+pathspecs under `review_paths` in the project profile. Any workflow role can
+also be selected with `--agent`, including in repositories without a profile.
 
 ## Next steps
 

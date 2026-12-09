@@ -13,6 +13,7 @@ class ReviewRun(BaseModel):
     base: str
     provider: str
     pr: int | None
+    agents: list[str] = []
     pr_url: str = ''
     parent: str = ''
     previous: dict[str, list[Finding]] = {}

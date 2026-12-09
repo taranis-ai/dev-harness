@@ -21,8 +21,8 @@ def test_resume_and_follow_up_across_local_edits(monkeypatch, tmp_path):
     root = tmp_path / 'harness'
     (root / 'agents').mkdir(parents=True)
     (root / 'workflows').mkdir()
-    (root / 'workflows/review.yaml').write_text('agents: [reviewer, tester]')
-    for role in ['reviewer', 'tester']:
+    (root / 'workflows/review.yaml').write_text('agents: [reviewer, security]\noptional_agents: [tester]')
+    for role in ['reviewer', 'security', 'tester']:
         (root / 'agents' / f'{role}.md').write_text(role)
     monkeypatch.setattr(cli, 'STATE', state)
     monkeypatch.setattr(cli, 'ROOT', root)
@@ -32,7 +32,8 @@ def test_resume_and_follow_up_across_local_edits(monkeypatch, tmp_path):
         'category': 'correctness', 'path': 'library.py', 'line': 1, 'severity': 'medium',
         'title': 'Incorrect result', 'evidence': 'The result changed.', 'recommendation': 'Use the baseline value.',
     }
-    replies = {'reviewer': {'summary': 'Reviewed.', 'findings': [finding]}, 'tester': None}
+    clean_review = {'summary': 'Reviewed.', 'findings': []}
+    replies = {'reviewer': clean_review, 'security': clean_review, 'tester': None}
     calls = []
     real_run = subprocess.run
 
@@ -47,14 +48,14 @@ def test_resume_and_follow_up_across_local_edits(monkeypatch, tmp_path):
 
     monkeypatch.setattr(subprocess, 'run', fake_provider)
     runner = CliRunner()
-    first = runner.invoke(cli.app, ['review', '--repo', str(repo), '--base', 'main'])
+    first = runner.invoke(cli.app, ['review', '--repo', str(repo), '--base', 'main', '--agent', 'tester'])
     assert first.exit_code == 1, first.output
     (parent,) = state.iterdir()
     assert f'harness resume {parent.name}' in first.output
     cached = (parent / 'checkpoints/reviewer.json').read_bytes()
 
     calls.clear()
-    replies['tester'] = {'summary': 'Reviewed coverage.', 'findings': []}
+    replies['tester'] = {'summary': 'Reviewed coverage.', 'findings': [finding]}
     resumed = runner.invoke(cli.app, ['resume', parent.name])
     assert resumed.exit_code == 0, resumed.output
     assert [role for role, _ in calls] == ['tester']
@@ -74,23 +75,29 @@ def test_resume_and_follow_up_across_local_edits(monkeypatch, tmp_path):
     assert not calls
     assert (parent / 'review.md').read_bytes() == original_report
 
-    incomplete = runner.invoke(cli.app, ['review', '--follow-up', parent.name])
+    incomplete = runner.invoke(cli.app, ['review', '--follow-up', parent.name, '--agent', 'reviewer'])
     assert incomplete.exit_code == 1, incomplete.output
+    assert {role for role, _ in calls} == {'reviewer', 'tester'}
     child, = set(state.iterdir()) - {parent}
     assert '**Unverified** — Incorrect result' in (child / 'review.md').read_text()
     assert (parent / 'review.md').read_bytes() == original_report
     calls.clear()
-    replies['reviewer'] = {
+    replies['tester'] = {
         'summary': 'Checked current source.', 'findings': [],
         'assessments': [{'number': 1, 'status': 'addressed', 'evidence': 'library.py:1 again returns the baseline value.'}],
     }
     resumed_child = runner.invoke(cli.app, ['resume', child.name])
     assert resumed_child.exit_code == 0, resumed_child.output
-    assert len(calls) == 1 and calls[0][0] == 'reviewer' and finding['title'] in calls[0][1]
+    assert len(calls) == 1 and calls[0][0] == 'tester' and finding['title'] in calls[0][1]
     report = (child / 'review.md').read_text()
     assert parent.name in report and '**Addressed** — Incorrect result' in report
     assert 'library.py:1 again returns the baseline value.' in report
     assert (parent / 'review.md').read_bytes() == original_report
+
+    calls.clear()
+    follow_up = runner.invoke(cli.app, ['review', '--follow-up', child.name])
+    assert follow_up.exit_code == 0, follow_up.output
+    assert {role for role, _ in calls} == {'reviewer', 'security'}
 
 
 def test_legacy_markdown_run_reports_how_to_start_a_checkpoint(monkeypatch, tmp_path):

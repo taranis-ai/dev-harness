@@ -187,29 +187,46 @@ sys.exit({provider_exit})
     monkeypatch.setattr(cli, 'fetch_pr_diff_ranges', lambda repository, pr, head: {filename: [(1, 1)]})
     monkeypatch.setattr(cli, 'command', lambda provider, model, daybreak: [sys.executable, '-c', provider_script])
 
-    result = CliRunner().invoke(cli.app, ['review', '--repo', str(repo), '--pr', '123'])
+    notifications = []
+    real_run = subprocess.run
+
+    def record_notification(args, **kwargs):
+        if args[0] == 'notify-send':
+            notifications.append(args)
+            raise subprocess.CalledProcessError(1, args, stderr='Desktop unavailable')
+        return real_run(args, **kwargs)
+
+    monkeypatch.setenv('DISPLAY', ':99')
+    monkeypatch.setattr(subprocess, 'run', record_notification)
+    result = CliRunner().invoke(cli.app, ['review', '--repo', str(repo), '--pr', '123', '--agent', 'api-compatibility'])
 
     (run_dir,) = state.iterdir()
     if head_changed:
         assert result.exit_code == 1
         assert 'PR #123 changed after fetching discussion.' in result.stderr
         assert 'started' not in result.output
+        assert not notifications
         assert not list(run_dir.iterdir())
         assert not git(repo, 'for-each-ref', 'refs/dev-harness')
         return
 
     assert result.exit_code == provider_exit, result.output
+    status = 'incomplete' if provider_exit else 'finished'
+    assert [args[-2:] for args in notifications] == [[f'Review {status} — repo PR #123', str(run_dir / 'review.md')]]
+    assert 'Could not send desktop notification: Desktop unavailable' in result.stderr
     assert 'Reviewing PR #123 against origin/main' in result.output
     if provider_exit:
         assert 'reviewer: failed (see reviewer.md)' in result.output
     assert json.loads((run_dir / 'pr-discussion.json').read_text()) == discussion
     report = (run_dir / 'review.md').read_text()
     assert '[GitHub discussion used for this review](pr-discussion.json)' in report
-    assert report.count('Provider received PR content.') == 3
+    assert report.count('Provider received PR content.') == 2
+    assert {path.stem for path in (run_dir / 'checkpoints').glob('*.json')} == {'reviewer', 'api-compatibility'}
     draft_path = run_dir / 'github-review.md'
     if provider_exit:
         assert not draft_path.exists()
         assert not (run_dir / 'github-inline.md').exists()
+        assert not (run_dir / 'github-inline.json').exists()
     else:
         assert f'GitHub draft: {draft_path}' in result.output
         draft = draft_path.read_text()
@@ -225,9 +242,19 @@ sys.exit({provider_exit})
         inline, body = (run_dir / 'github-inline.md').read_text().split('# Review body')
         file_hash = hashlib.sha256(filename.encode()).hexdigest()
         assert f'https://github.com/example/project/pull/123/files#diff-{file_hash}R1' in inline
+        assert location_link in inline
         assert inline.count('Keep the header and add the new text below it.') == 1
         assert 'Update the reader' not in inline and 'Update the reader' in body
         assert 'Preserve the expected header' not in body
+        payload = json.loads((run_dir / 'github-inline.json').read_text())
+        comment, = payload['comments']
+        assert payload['commit_id'] == pr_head and 'event' not in payload
+        assert (comment['path'], comment['side'], comment['line']) == (filename, 'RIGHT', 1)
+        assert 'Keep the header and add the new text below it.' in comment['body']
+        assert payload['body'] == body.strip()
+        command = f'gh api --hostname github.com --method POST repos/example/project/pulls/123/reviews --input {run_dir / "github-inline.json"}'
+        assert result.output.splitlines()[-1] == command
+        assert f'```sh\n{command}\n```' in inline
     worktree = run_dir / 'worktree'
     if leave_file:
         assert (worktree / 'unexpected.txt').is_file()
@@ -243,9 +270,12 @@ sys.exit({provider_exit})
     if not provider_exit and not leave_file:
         resumed = CliRunner().invoke(cli.app, ['resume', run_dir.name])
         assert resumed.exit_code == 0 and 'started' not in resumed.output
+        assert resumed.output.splitlines()[-1] == command
+        assert len(notifications) == 1
         discussion['comments'].append({'body': 'The author has updated their explanation.'})
         stale = CliRunner().invoke(cli.app, ['resume', run_dir.name])
         assert stale.exit_code == 1 and f'harness review --follow-up {run_dir.name}' in stale.output
+        assert command not in stale.output
         assert 'updated their explanation' not in (run_dir / 'pr-discussion.json').read_text()
 
         git(remote, 'switch', 'proposed')
@@ -340,21 +370,31 @@ def test_taranis_review_selects_specialists_and_isolates_daybreak(monkeypatch, t
 
     monkeypatch.setattr(subprocess, 'run', record_provider)
     options = ['review', '--repo', str(repo), '--base', 'main']
+    result = CliRunner().invoke(cli.app, [*options, '--agent', 'typo'])
+    assert result.exit_code == 2 and 'Unknown agent: typo' in result.output
+    assert not (tmp_path / 'state').exists()
+
     readme.write_text('updated documentation\n')
     result = CliRunner().invoke(cli.app, options)
     assert result.exit_code == 0, result.output
-    assert set(commands) == {'reviewer', 'tester', 'security'}
-    _, profile = cli.detect(repo)
-    assert 'api-compatibility' in cli.review_roles(repo, 'main', profile, {'api-compatibility'})
+    assert set(commands) == {'reviewer', 'security'}
+
+    commands.clear()
+    result = CliRunner().invoke(cli.app, [*options, '--agent', 'tester', '--agent', 'api-compatibility', '--agent', 'tester'])
+    assert result.exit_code == 0, result.output
+    assert set(commands) == {'reviewer', 'tester', 'api-compatibility'}
 
     model.unlink()
     cli.git(repo, 'add', '-u')
-    assert set(cli.review_roles(repo, 'main', profile, {})) == {*commands, 'database-concurrency'}
+    commands.clear()
+    result = CliRunner().invoke(cli.app, options)
+    assert result.exit_code == 0, result.output
+    assert set(commands) == {'reviewer', 'security', 'database-concurrency'}
     client.write_text('changed client\n')
     commands.clear()
     result = CliRunner().invoke(cli.app, options)
     assert result.exit_code == 0, result.output
-    assert set(commands) == {'reviewer', 'tester', 'security', 'database-concurrency', 'api-compatibility'}
+    assert set(commands) == {'reviewer', 'security', 'database-concurrency', 'api-compatibility'}
     for role, args in commands.items():
         assert args[args.index('--cyber-access-program') + 1] == ('daybreak_blue' if role == 'security' else 'standard')
         assert ('--model=gpt-5.6-sol' in args) == (role == 'security')
@@ -362,8 +402,9 @@ def test_taranis_review_selects_specialists_and_isolates_daybreak(monkeypatch, t
     assert 'security: started (codex, model gpt-5.6-sol, Daybreak Blue)' in result.output
 
     commands.clear()
-    result = CliRunner().invoke(cli.app, [*options, '--provider', 'claude'])
+    result = CliRunner().invoke(cli.app, [*options, '--provider', 'claude', '--agent', 'reviewer', '--agent', 'security'])
     assert result.exit_code == 0, result.output
+    assert set(commands) == {'reviewer', 'security'}
     for args in commands.values():
         assert args[0] == 'claude'
         assert '--cyber-access-program' not in args and '--model=gpt-5.6-sol' not in args

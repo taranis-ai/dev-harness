@@ -112,12 +112,15 @@ def location_link(finding: Finding, url: str) -> str:
     return f'[{label}]({url})'
 
 
-def render_finding(finding: Finding, reviewers: str = '', *, github_blob_url: str = '') -> str:
-    label = f'{finding.path}:{finding.line}'
-    location = f'`{label}`'
+def source_location(finding: Finding, github_blob_url: str) -> str:
     path = PurePosixPath(finding.path)
     if github_blob_url and path.parts and not path.is_absolute() and '..' not in path.parts:
-        location = location_link(finding, f'{github_blob_url}/{quote(path.as_posix())}#L{finding.line}')
+        return location_link(finding, f'{github_blob_url}/{quote(path.as_posix())}#L{finding.line}')
+    return f'`{finding.path}:{finding.line}`'
+
+
+def render_finding(finding: Finding, reviewers: str = '', *, github_blob_url: str = '') -> str:
+    location = source_location(finding, github_blob_url)
     if reviewers:
         location += f' · Reported by {reviewers}'
     return (
@@ -218,25 +221,31 @@ def render_github_review(reports: list[ReviewerResult], *, github_blob_url: str)
     return None
 
 
-def render_inline_review(
+def inline_review_drafts(
     reports: list[ReviewerResult], *, pr_url: str, github_blob_url: str, diff_ranges: dict[str, list[tuple[int, int]]],
-) -> str | None:
+) -> tuple[str, dict] | None:
     comments = []
+    markdown_comments = []
     review_body = []
     for item in consolidated_findings(reports):
         finding = item.finding
         if any(start <= finding.line <= end for start, end in diff_ranges.get(finding.path, [])):
             file_hash = hashlib.sha256(finding.path.encode()).hexdigest()
-            location = location_link(finding, f'{pr_url}/files#diff-{file_hash}R{finding.line}')
-            comments.append(f'{location}\n\n**{finding.title}**\n\n{finding.evidence}\n\n{finding.recommendation}')
+            diff_link = f'[Open PR diff]({pr_url}/files#diff-{file_hash}R{finding.line})'
+            body = f'**{finding.title}**\n\n{finding.evidence}\n\n{finding.recommendation}'
+            comments.append({'path': finding.path, 'line': finding.line, 'side': 'RIGHT', 'body': body})
+            markdown_comments.append(f'{source_location(finding, github_blob_url)} · {diff_link}\n\n{body}')
         else:
             review_body.append(render_finding(finding, github_blob_url=github_blob_url))
     if not comments:
         return None
     sections = [
-        '# Inline comments', 'Open each line and paste the text beneath its link into a separate review comment.',
-        '\n\n---\n\n'.join(comments),
+        '# Inline comments', 'To add a comment manually, open its PR diff, click **+** on the line, '
+        'and paste the text beneath the link into the pending review. '
+        'The file link opens the exact source line at the reviewed commit.',
+        '\n\n---\n\n'.join(markdown_comments),
     ]
     if review_body:
         sections.extend(['# Review body', *review_body])
-    return '\n\n'.join(sections) + '\n'
+    payload = {'commit_id': github_blob_url.rsplit('/', 1)[1], 'comments': comments, 'body': '\n\n'.join(review_body)}
+    return '\n\n'.join(sections) + '\n', payload
