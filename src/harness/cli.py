@@ -86,12 +86,19 @@ def command(provider, model=None, daybreak=False):
         return ['codex', '-a', 'never', 'exec', '--sandbox', 'read-only', '--cyber-access-program', access, *model_args, '-']
     if provider == 'claude':
         return ['claude', '-p', '--output-format', 'text', '--tools', 'Read,Grep,Glob', '--permission-mode', 'dontAsk', *model_args]
+    if provider == 'agy':
+        denied_actions = ['write_file(*)', 'command(*)', 'mcp(*)', 'read_url(*)', 'execute_url(*)']
+        # A prompt supplied with -p takes precedence over the review on stdin.
+        return [
+            'agy', '--mode', 'plan', '--sandbox', '--settings', json.dumps({'permissions': {'deny': denied_actions}}),
+            '--output-format', 'text', *model_args,
+        ]
     raise ValueError(f'Unknown provider: {provider}')
 
 
 @app.command()
 def doctor():
-    for name in ('git', 'gh', 'codex', 'claude', 'notify-send'):
+    for name in ('git', 'gh', 'codex', 'claude', 'agy', 'notify-send'):
         typer.echo(f'{name}: {shutil.which(name) or "not installed"}')
     typer.echo(f'Configuration: {CONFIG}')
     typer.echo(f'State: {STATE}')
@@ -162,7 +169,9 @@ def resume(run_id: str):
 @app.command()
 def review(
     repo: Path | None = None,
-    provider: str = '',
+    provider: Annotated[str, typer.Option(
+        help='Run all selected reviewers with codex, claude, or agy (Google Antigravity).',
+    )] = '',
     base: str = '',
     pr: Annotated[int | None, typer.Option(min=1, help='Review this GitHub PR from origin.')] = None,
     agents: Annotated[list[str] | None, typer.Option(

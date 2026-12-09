@@ -9,8 +9,12 @@ from typer.testing import CliRunner
 from harness import cli
 
 
-@pytest.mark.parametrize('provider_override', ['', 'codex'])
-def test_review_selects_models_and_sends_prompt_through_stdin(monkeypatch, tmp_path, provider_override):
+@pytest.mark.parametrize(('security_provider', 'security_model', 'provider_override'), [
+    ('claude', 'sonnet', ''), ('claude', 'sonnet', 'codex'), ('agy', 'gemini-example', ''),
+])
+def test_review_selects_models_and_sends_prompt_through_stdin(
+    monkeypatch, tmp_path, security_provider, security_model, provider_override,
+):
     root = tmp_path / 'harness'
     (root / 'agents').mkdir(parents=True)
     (root / 'workflows').mkdir()
@@ -20,13 +24,13 @@ def test_review_selects_models_and_sends_prompt_through_stdin(monkeypatch, tmp_p
     (root / 'workflows' / 'review.yaml').write_text('agents: [reviewer, security, tester]\n')
     config = tmp_path / 'config'
     config.mkdir()
-    (config / 'config.yaml').write_text('''
+    (config / 'config.yaml').write_text(f'''
 agents:
   reviewer:
     model: gpt-example
   security:
-    provider: claude
-    model: sonnet
+    provider: {security_provider}
+    model: {security_model}
   tester: claude
 ''')
     repo = tmp_path / 'repo'
@@ -72,6 +76,11 @@ agents:
     def fake_run(args, *, input, **kwargs):
         assert all('private diff' not in arg for arg in args)
         assert 'private diff' in input
+        if args[0] == 'agy':
+            assert args[args.index('--mode') + 1] == 'plan'
+            assert '--sandbox' in args and '-p' not in args
+            denied = json.loads(args[args.index('--settings') + 1])['permissions']['deny']
+            assert {'write_file(*)', 'command(*)', 'mcp(*)'} <= set(denied)
         role = input.splitlines()[0]
         commands[role] = (args[0], [arg for arg in args if arg.startswith('--model=')])
         assert 'Return only a JSON object following this schema.' in input
@@ -93,7 +102,8 @@ agents:
     assert result.exit_code == 0, result.output
     assert commands['reviewer'] == ('codex', ['--model=gpt-example'])
     assert commands['tester'] == (provider_override or 'claude', [])
-    assert commands['security'] == (('codex', []) if provider_override else ('claude', ['--model=sonnet']))
+    expected_security = ('codex', []) if provider_override else (security_provider, [f'--model={security_model}'])
+    assert commands['security'] == expected_security
     (run_dir,) = state.iterdir()
     combined = (run_dir / 'review.md').read_text()
     assert '## reviewer (codex, model gpt-example) — OK' in combined

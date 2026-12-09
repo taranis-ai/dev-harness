@@ -5,14 +5,16 @@ coding-agent tools developers already use. Editor integrations may call the
 CLI, but are not part of the core architecture.
 
 The local prototype uses LangGraph to run provider-independent Markdown agents
-through Codex or Claude Code. It uses each tool's existing authentication and
-writes reports outside the repository under review. It does not require an API
-key, server or database.
+through Codex, Claude Code, or Google's Antigravity CLI. It uses each tool's
+existing authentication and writes reports outside the repository under review.
+It does not require an API key, server or database.
 
 ## Start
 
-Install uv and authenticate Codex (`codex login`) or Claude Code using its
-normal login flow. From this directory:
+Install uv and sign in to Codex (`codex login`), Claude Code, or Antigravity
+CLI (`agy`). [Antigravity CLI setup](https://antigravity.google/docs/getting-started/?tab=cli)
+
+From the dev-harness checkout, install the harness and start a review.
 
 ```sh
 uv sync
@@ -22,6 +24,9 @@ cd /path/to/taranis-ai
 harness info
 harness review --provider codex
 ```
+
+Use `harness review --provider agy` to run all selected reviewers through
+Antigravity. Run `agy models` to list the model IDs available to your account.
 
 Use `--repo /path/to/repo` from anywhere, or `--base origin/main` to override
 the base. Generic repositories default to `origin/main`. No changes are pushed
@@ -120,6 +125,8 @@ agents:
     provider: codex
     model: gpt-5.6-sol
     daybreak: true
+  tester:
+    provider: agy
 ```
 
 Each role can take a provider name or a mapping with `provider` and `model`.
@@ -129,6 +136,10 @@ request Daybreak Blue using your existing account access. Every other Codex
 reviewer explicitly requests standard access. Switching a role to another
 provider with `--provider` selects that provider's default model. A switch
 to Codex uses standard access.
+
+Set `model` on an Antigravity role to a model ID from `agy models`.
+To use Antigravity by default, set `default_provider: agy` and give any
+Codex-specific model overrides an explicit `provider: codex`.
 
 Reports live under `~/.local/state/dev-harness` (or `XDG_STATE_HOME`). The
 combined report shows configured model overrides, and a failed role points to
@@ -211,8 +222,10 @@ to the merge base, but not untracked files. Keep the checkout stable while a
 review runs.
 
 Prompts and diffs are streamed to providers through stdin. Codex requests a
-read-only sandbox. Claude restricts built-in tools, but this is not OS-level
-isolation, and local plugins, hooks or MCP configuration may affect behavior.
+read-only sandbox. Claude restricts built-in tools. Antigravity runs in plan
+mode, requests its terminal sandbox, and denies file writes, shell commands,
+web access, and MCP tools for the session. Local permissions, plugins, and
+hooks can affect tool access.
 Only use trusted repositories and agent configurations, and verify effective
 permissions before use. Source, PR discussion and private prompts may be
 transmitted to the selected provider. Existing subscription eligibility and
