@@ -11,10 +11,12 @@ It does not require an API key, server or database.
 
 ## Start
 
-Install uv and sign in to Codex (`codex login`), Claude Code, or Antigravity
-CLI (`agy`). [Antigravity CLI setup](https://antigravity.google/docs/getting-started/?tab=cli)
+Install `uv` and sign in to at least one supported provider CLI:
+- **Codex** (`provider: codex`): `codex login`
+- **Claude Code** (`provider: claude`): run `claude` once to sign in
+- **Antigravity CLI** (`provider: agy`): [Antigravity CLI setup](https://antigravity.google/docs/getting-started/?tab=cli) (if installed to `~/.local/bin`, make sure `~/.local/bin` is on your `PATH`)
 
-From the dev-harness checkout, install the harness and start a review.
+From the dev-harness checkout, install the harness and verify your setup:
 
 ```sh
 uv sync
@@ -25,8 +27,9 @@ harness info
 harness review --provider codex
 ```
 
-Use `harness review --provider agy` to run all selected reviewers through
-Antigravity. Run `agy models` to list the model IDs available to your account.
+Use `--provider codex`, `--provider claude`, or `--provider agy` to override the
+provider for a run. For Antigravity, run `agy models` to list the exact model
+IDs available to your account (for example `gemini-4-neon-medium`).
 
 Use `--repo /path/to/repo` from anywhere, or `--base origin/main` to override
 the base. Generic repositories default to `origin/main`. No changes are pushed
@@ -113,7 +116,8 @@ checkpoint for that branch or PR.
 
 ## Personal configuration
 
-Create `~/.config/dev-harness/config.yaml` (or use XDG_CONFIG_HOME):
+Create `~/.config/dev-harness/config.yaml` (or use `XDG_CONFIG_HOME`). Supported
+provider names are `codex`, `claude`, and `agy`:
 
 ```yaml
 default_provider: codex
@@ -127,19 +131,27 @@ agents:
     daybreak: true
   tester:
     provider: agy
+    model: gemini-4-neon-medium
+  database-concurrency:
+    provider: claude
 ```
 
-Each role can take a provider name or a mapping with `provider` and `model`.
-Omit `provider` to use `default_provider`, and omit `model` to use the provider
-CLI's configured model. Set `daybreak: true` on the Codex `security` role to
-request Daybreak Blue using your existing account access. Every other Codex
-reviewer explicitly requests standard access. Switching a role to another
-provider with `--provider` selects that provider's default model. A switch
-to Codex uses standard access.
+Each role in `workflows/review.yaml` (`reviewer`, `security`, `tester`,
+`database-concurrency`, `api-compatibility`) can take a provider name or a
+mapping with `provider` and `model`. Omit `provider` to use `default_provider`,
+and omit `model` to use the provider CLI's configured default model. There is no
+global `default_model` setting, so to pin a specific model across all roles,
+list each role under `agents:`.
 
-Set `model` on an Antigravity role to a model ID from `agy models`.
-To use Antigravity by default, set `default_provider: agy` and give any
-Codex-specific model overrides an explicit `provider: codex`.
+Set `daybreak: true` on the Codex `security` role to request Daybreak Blue using
+your existing account access. Every other Codex reviewer explicitly requests
+standard access. Switching a role to another provider with `--provider` selects
+that provider's default model. A switch to Codex uses standard access.
+
+Set `model` on an Antigravity role to an exact model ID from `agy models`
+(such as `gemini-4-neon-medium` or `gemini-4-neon-high`). To use Antigravity
+by default, set `default_provider: agy` and give any Codex- or Claude-specific
+model overrides an explicit `provider`.
 
 Reports live under `~/.local/state/dev-harness` (or `XDG_STATE_HOME`). The
 combined report shows configured model overrides, and a failed role points to
