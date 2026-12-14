@@ -455,7 +455,7 @@ def run_review(cwd, run, settings, profile, workflow, run_dir=None, *, resume_fr
             for role in pending:
                 def execute(state, role=role):
                     result = run_role(role, providers[role], prompts[role], cwd, settings.timeout,
-                                      run_dir, github_blob_url, len(run.previous.get(role, [])))
+                                      run_dir, github_blob_url, len(run.previous.get(role, [])), pr=run.pr)
                     return {'reports': [result]}
                 graph.add_node(role, execute)
                 graph.add_edge(START, role)
@@ -481,7 +481,7 @@ def run_review(cwd, run, settings, profile, workflow, run_dir=None, *, resume_fr
                     + f'\nDiff:\n{diff}'
                 )
                 triage_result = run_triage(
-                    triage_role, triage_provider, triage_prompt, cwd, settings.timeout, run_dir, len(consolidated),
+                    triage_role, triage_provider, triage_prompt, cwd, settings.timeout, run_dir, len(consolidated), pr=run.pr,
                 )
 
         draft_command = write_reports(run, run_dir, reports, github_blob_url, pr_url, diff_ranges, triage=triage_result)
@@ -508,7 +508,13 @@ def notify_review_finished(run, report_path, complete):
         typer.echo(f'Could not send desktop notification: {detail}', err=True)
 
 
-def run_role(role, provider, prompt, cwd, timeout, run_dir, github_blob_url, previous_count):
+def write_markdown(path: Path, body: str, pr: int | None):
+    if pr is not None:
+        body = f'# PR #{pr}\n\n{body}'
+    path.write_text(body, encoding='utf-8')
+
+
+def run_role(role, provider, prompt, cwd, timeout, run_dir, github_blob_url, previous_count, *, pr):
     selected, model, daybreak = provider
     label = f'{selected}, model {model}' if model else selected
     if daybreak:
@@ -529,7 +535,7 @@ def run_role(role, provider, prompt, cwd, timeout, run_dir, github_blob_url, pre
         report = 'Incomplete assessment of previous findings.\n\n' + report
         ok = False
     report_path = run_dir / f'{role}.md'
-    report_path.write_text(report, encoding='utf-8')
+    write_markdown(report_path, report, pr)
     checkpoint = ReviewerResult(role=role, provider_label=label, ok=ok, report='' if review else report, review=review)
     save_result(run_dir, checkpoint)
     status = 'finished' if ok else f'failed (see {report_path.name})'
@@ -537,7 +543,7 @@ def run_role(role, provider, prompt, cwd, timeout, run_dir, github_blob_url, pre
     return checkpoint
 
 
-def run_triage(role, provider, prompt, cwd, timeout, run_dir, finding_count):
+def run_triage(role, provider, prompt, cwd, timeout, run_dir, finding_count, *, pr):
     selected, model, daybreak = provider
     label = f'{selected}, model {model}' if model else selected
     if daybreak:
@@ -558,7 +564,7 @@ def run_triage(role, provider, prompt, cwd, timeout, run_dir, finding_count):
         report = 'Invalid or incomplete triage output.\n\n' + report
         ok = False
     report_path = run_dir / f'{role}.md'
-    report_path.write_text(report, encoding='utf-8')
+    write_markdown(report_path, report, pr)
     checkpoint = TriageResult(role=role, provider_label=label, ok=ok, report='' if triage else report, triage=triage)
     save_triage(run_dir, checkpoint)
     status = 'finished' if ok else f'failed (see {report_path.name})'
@@ -585,7 +591,7 @@ def write_reports(run, run_dir, reports, github_blob_url, pr_url, diff_ranges, *
         combined_report = f'Follow-up to run `{run.parent}`\n\n' + combined_report
     if pr_url:
         combined_report = '[GitHub discussion used for this review](pr-discussion.json)\n\n' + combined_report
-    (run_dir/'review.md').write_text(combined_report)
+    write_markdown(run_dir / 'review.md', combined_report, run.pr)
     typer.echo(f'Report: {run_dir / "review.md"}')
 
     repository = ''
@@ -599,7 +605,7 @@ def write_reports(run, run_dir, reports, github_blob_url, pr_url, diff_ranges, *
     issues_bundle = issue_drafts(triage, repository=repository, run_id=run_dir.name)
     if issues_bundle:
         issues_md, drafts = issues_bundle
-        issues_md_path.write_text(issues_md, encoding='utf-8')
+        write_markdown(issues_md_path, issues_md, run.pr)
         issues_json_path.write_text(json.dumps(drafts, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
         typer.echo(f'Follow-up issue drafts: {issues_md_path}')
     else:
@@ -611,7 +617,7 @@ def write_reports(run, run_dir, reports, github_blob_url, pr_url, diff_ranges, *
         draft_path = run_dir / 'github-review.md'
         github_review = render_github_review(reports, github_blob_url=github_blob_url, triage=triage)
         if github_review is not None:
-            draft_path.write_text(github_review, encoding='utf-8')
+            write_markdown(draft_path, github_review, run.pr)
             typer.echo(f'GitHub draft: {draft_path}')
         else:
             draft_path.unlink(missing_ok=True)
@@ -639,10 +645,12 @@ def write_inline_review(run_dir, reports, pr_url, github_blob_url, diff_ranges, 
         'gh', 'api', '--hostname', 'github.com', '--method', 'POST',
         f'repos/{repository}/pulls/{number}/reviews', '--input', str(payload_path),
     ])
-    inline_path.write_text(
+    write_markdown(
+        inline_path,
         '# Create a pending GitHub review\n\nPaste this command in your terminal to create the line comments together. '
         'Inspect and submit them from **Files changed** when ready.\n\n'
-        f'```sh\n{draft_command}\n```\n\n{markdown}', encoding='utf-8',
+        f'```sh\n{draft_command}\n```\n\n{markdown}',
+        int(number),
     )
     typer.echo(f'GitHub inline comments: {inline_path}')
     return draft_command
@@ -923,7 +931,7 @@ def fix(
         if parsed is not None else raw_report
     )
     report_path = fix_dir / f'{fixer_role}.md'
-    report_path.write_text(report_text, encoding='utf-8')
+    write_markdown(report_path, report_text, checkpoint.run.pr)
 
     status = 'finished' if ok else f'failed (see {report_path.name})'
     typer.echo(f'{fixer_role}: {status}')

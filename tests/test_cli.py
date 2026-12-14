@@ -522,6 +522,8 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
     (run_dir,) = state.iterdir()
     assert calls == ['reviewer', 'scope-triage']
 
+    assert (run_dir / 'scope-triage.md').read_text().startswith('# PR #77\n\n')
+
     # Resume should reuse reviewer and only retry scope-triage.
     calls.clear()
     fail_triage['fail'] = False
@@ -530,6 +532,8 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
     assert calls == ['scope-triage']
 
     report = (run_dir / 'review.md').read_text()
+    for path in run_dir.glob('*.md'):
+        assert path.read_text().startswith('# PR #77\n\n'), path.name
     assert '# Scope & Triage' in report
     assert '# Follow-up issues' in report
     assert '# Dropped findings' in report
@@ -543,6 +547,11 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
 
     drafts = json.loads((run_dir / 'github-issues.json').read_text())
     assert len(drafts) == 1 and drafts[0]['parent_issue'] == 412
+
+    fixed = runner.invoke(cli.app, ['fix', run_dir.name])
+    assert fixed.exit_code == 0, fixed.output
+    (fix_report,) = (run_dir / 'fixes').glob('*/fixer.md')
+    assert fix_report.read_text().startswith('# PR #77\n\n')
 
     # Interactive publish: create sub-issue and pending review with linked issue number.
     posted = []
