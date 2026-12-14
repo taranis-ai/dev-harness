@@ -208,7 +208,9 @@ sys.exit({provider_exit})
 
     monkeypatch.setenv('DISPLAY', ':99')
     monkeypatch.setattr(subprocess, 'run', record_notification)
-    result = CliRunner().invoke(cli.app, ['review', '--repo', str(repo), '--pr', '123', '--agent', 'api-compatibility'])
+    result = CliRunner().invoke(
+        cli.app, ['review', '--repo', str(repo), '--pr', '123', '--agent', 'api-compatibility', '--no-triage'],
+    )
 
     (run_dir,) = state.iterdir()
     if head_changed:
@@ -304,7 +306,7 @@ if 'Check each numbered previous finding' in prompt:
 print(json.dumps(reply))
 '''
         monkeypatch.setattr(cli, 'command', lambda provider, model, daybreak: [sys.executable, '-c', follow_up_provider])
-        follow_up = CliRunner().invoke(cli.app, ['review', '--follow-up', run_dir.name])
+        follow_up = CliRunner().invoke(cli.app, ['review', '--follow-up', run_dir.name, '--no-triage'])
         assert follow_up.exit_code == 0, follow_up.output
         child, = set(state.iterdir()) - {run_dir}
         assert (child / 'review.md').read_text().count('**Addressed**') == 2
@@ -376,6 +378,8 @@ def test_taranis_review_selects_specialists_and_isolates_daybreak(monkeypatch, t
             return real_run(args, **kwargs)
         role = roles_by_prompt[kwargs['input'].splitlines()[0]]
         commands[role] = args
+        if role == 'scope-triage':
+            return subprocess.CompletedProcess(args, 0, stdout='{"scope_summary":"In scope.","decisions":[]}', stderr='')
         return subprocess.CompletedProcess(args, 0, stdout='{"summary":"Reviewed.","findings":[]}', stderr='')
 
     monkeypatch.setattr(subprocess, 'run', record_provider)
@@ -387,24 +391,29 @@ def test_taranis_review_selects_specialists_and_isolates_daybreak(monkeypatch, t
     readme.write_text('updated documentation\n')
     result = CliRunner().invoke(cli.app, options)
     assert result.exit_code == 0, result.output
+    assert set(commands) == {'reviewer', 'security', 'scope-triage'}
+
+    commands.clear()
+    result = CliRunner().invoke(cli.app, [*options, '--no-triage'])
+    assert result.exit_code == 0, result.output
     assert set(commands) == {'reviewer', 'security'}
 
     commands.clear()
-    result = CliRunner().invoke(cli.app, [*options, '--agent', 'tester', '--agent', 'api-compatibility', '--agent', 'tester'])
+    result = CliRunner().invoke(cli.app, [*options, '--agent', 'tester', '--agent', 'api-compatibility', '--agent', 'tester', '--no-triage'])
     assert result.exit_code == 0, result.output
     assert set(commands) == {'reviewer', 'tester', 'api-compatibility'}
 
     model.unlink()
     cli.git(repo, 'add', '-u')
     commands.clear()
-    result = CliRunner().invoke(cli.app, options)
+    result = CliRunner().invoke(cli.app, [*options, '--no-triage'])
     assert result.exit_code == 0, result.output
     assert set(commands) == {'reviewer', 'security', 'database-concurrency'}
     client.write_text('changed client\n')
     commands.clear()
     result = CliRunner().invoke(cli.app, options)
     assert result.exit_code == 0, result.output
-    assert set(commands) == {'reviewer', 'security', 'database-concurrency', 'api-compatibility'}
+    assert set(commands) == {'reviewer', 'security', 'database-concurrency', 'api-compatibility', 'scope-triage'}
     for role, args in commands.items():
         assert args[args.index('--cyber-access-program') + 1] == ('daybreak_blue' if role == 'security' else 'standard')
         assert ('--model=gpt-5.6-sol' in args) == (role == 'security')
@@ -412,7 +421,7 @@ def test_taranis_review_selects_specialists_and_isolates_daybreak(monkeypatch, t
     assert 'security: started (codex, model gpt-5.6-sol, Daybreak Blue)' in result.output
 
     commands.clear()
-    result = CliRunner().invoke(cli.app, [*options, '--provider', 'claude', '--agent', 'reviewer', '--agent', 'security'])
+    result = CliRunner().invoke(cli.app, [*options, '--provider', 'claude', '--agent', 'reviewer', '--agent', 'security', '--no-triage'])
     assert result.exit_code == 0, result.output
     assert set(commands) == {'reviewer', 'security'}
     for args in commands.values():
@@ -424,3 +433,259 @@ def test_taranis_review_selects_specialists_and_isolates_daybreak(monkeypatch, t
 def test_daybreak_is_reserved_for_codex_security(role, provider):
     with pytest.raises(ValueError, match='Daybreak Blue requires the security role with the Codex provider'):
         cli.Settings.model_validate({'default_provider': provider, 'agents': {role: {'daybreak': True}}})
+
+
+def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
+    git = cli.git
+    remote = tmp_path / 'remote'
+    git(tmp_path, 'init', '-b', 'main', str(remote))
+    git(remote, 'config', 'user.name', 'Test')
+    git(remote, 'config', 'user.email', 'test@example.com')
+    (remote / 'app.py').write_text('a = 1\nb = 2\nc = 3\n')
+    git(remote, 'add', 'app.py')
+    git(remote, 'commit', '-m', 'Base')
+    git(remote, 'switch', '-c', 'feature')
+    (remote / 'app.py').write_text('a = 10\nb = 20\nc = 30\n')
+    git(remote, 'commit', '-am', 'Feature change')
+    git(remote, 'update-ref', 'refs/pull/77/head', 'HEAD')
+    pr_head = git(remote, 'rev-parse', 'HEAD')
+    git(remote, 'switch', 'main')
+
+    repo = tmp_path / 'repo'
+    git(tmp_path, 'clone', str(remote), str(repo))
+    origin = 'https://github.com/example/project.git'
+    git(repo, 'remote', 'set-url', 'origin', origin)
+    git(repo, 'config', f'url.{remote.as_uri()}.insteadOf', origin)
+    git(repo, 'fetch', 'origin', 'main')
+
+    state = tmp_path / 'state'
+    monkeypatch.setattr(cli, 'CONFIG', tmp_path / 'config')
+    monkeypatch.setattr(cli, 'STATE', state)
+    discussion = {
+        'title': 'Update a',
+        'body': 'Fixes #412.',
+        'url': 'https://github.com/example/project/pull/77',
+        'head': pr_head,
+        'linked_issues': [{'number': 412, 'title': 'Parent issue', 'body': 'Update a only.', 'url': 'https://github.com/example/project/issues/412'}],
+        'comments': [], 'reviews': [], 'inline_comments': [],
+    }
+    monkeypatch.setattr(cli, 'fetch_pr_discussion', lambda r, pr: discussion)
+    monkeypatch.setattr(cli, 'fetch_pr_diff_ranges', lambda r, pr, h: {'app.py': [(1, 3)]})
+
+    reviewer_reply = json.dumps({
+        'summary': 'Found three issues.',
+        'findings': [
+            {'category': 'correctness', 'path': 'app.py', 'line': 1, 'severity': 'high',
+             'title': 'Wrong value for a', 'evidence': 'a is 10.', 'recommendation': 'Set a to 2.'},
+            {'category': 'maintainability', 'path': 'app.py', 'line': 2, 'severity': 'low',
+             'title': 'Refactor b helper', 'evidence': 'b is duplicated.', 'recommendation': 'Extract helper.'},
+            {'category': 'maintainability', 'path': 'app.py', 'line': 3, 'severity': 'low',
+             'title': 'Style nitpick', 'evidence': 'Spacing.', 'recommendation': 'Ignore.'},
+        ],
+    })
+    triage_reply = json.dumps({
+        'scope_summary': 'Changes to b and c exceed #412.',
+        'decisions': [
+            {'finding_number': 1, 'disposition': 'fix_now', 'reason': 'Core requirement of #412.'},
+            {'finding_number': 2, 'disposition': 'follow_up_issue', 'reason': 'Pre-existing cleanup.', 'issue_index': 1},
+            {'finding_number': 3, 'disposition': 'drop', 'reason': 'Pure nitpick.'},
+        ],
+        'out_of_scope_changes': [
+            {'path': 'app.py', 'description': 'Modified c outside #412.', 'recommendation': 'Revert c from this PR.'},
+        ],
+        'follow_up_issues': [
+            {'title': 'Extract b helper', 'body': 'Refactor duplicated b logic.', 'labels': ['tech-debt'], 'parent_issue': 412},
+        ],
+    })
+
+    roles_by_prompt = {p.read_text().splitlines()[0]: p.stem for p in (cli.ROOT/'agents').glob('*.md')}
+    fail_triage = {'fail': True}
+    calls = []
+    real_run = subprocess.run
+
+    def fake_run(args, **kwargs):
+        if args[0] != 'codex':
+            return real_run(args, **kwargs)
+        role = roles_by_prompt[kwargs['input'].splitlines()[0]]
+        calls.append(role)
+        if role == 'scope-triage':
+            assert 'Parent issue' in kwargs['input']
+            if fail_triage['fail']:
+                return subprocess.CompletedProcess(args, 1, stdout='', stderr='triage timeout')
+            return subprocess.CompletedProcess(args, 0, stdout=triage_reply, stderr='')
+        return subprocess.CompletedProcess(args, 0, stdout=reviewer_reply, stderr='')
+
+    monkeypatch.setattr(subprocess, 'run', fake_run)
+    runner = CliRunner()
+    first = runner.invoke(cli.app, ['review', '--repo', str(repo), '--pr', '77', '--agent', 'reviewer'])
+    assert first.exit_code == 1, first.output
+    (run_dir,) = state.iterdir()
+    assert calls == ['reviewer', 'scope-triage']
+
+    # Resume should reuse reviewer and only retry scope-triage.
+    calls.clear()
+    fail_triage['fail'] = False
+    resumed = runner.invoke(cli.app, ['resume', run_dir.name])
+    assert resumed.exit_code == 0, resumed.output
+    assert calls == ['scope-triage']
+
+    report = (run_dir / 'review.md').read_text()
+    assert '# Scope & Triage' in report
+    assert '# Follow-up issues' in report
+    assert '# Dropped findings' in report
+    assert '~~Style nitpick~~' in report
+
+    inline_payload = json.loads((run_dir / 'github-inline.json').read_text())
+    assert len(inline_payload['comments']) == 2
+    assert any(c['body'].startswith('**Wrong value for a**') for c in inline_payload['comments'])
+    assert any(c['body'].startswith('**[Follow-up] Refactor b helper**') for c in inline_payload['comments'])
+    assert not any('Style nitpick' in c['body'] for c in inline_payload['comments'])
+
+    drafts = json.loads((run_dir / 'github-issues.json').read_text())
+    assert len(drafts) == 1 and drafts[0]['parent_issue'] == 412
+
+    # Interactive publish: create sub-issue and pending review with linked issue number.
+    posted = []
+    monkeypatch.setattr(cli, 'create_github_issue', lambda r, t, b, labels: (
+        posted.append(('issue', r, t, labels)) or {'number': 500, 'id': 999, 'url': 'https://github.com/example/project/issues/500'}
+    ))
+    monkeypatch.setattr(cli, 'link_sub_issue', lambda r, parent, sub_id: posted.append(('sub_issue', r, parent, sub_id)) or {})
+    monkeypatch.setattr(cli, 'create_pending_review', lambda r, pr, payload: (
+        posted.append(('review', r, pr, payload)) or {'id': 88, 'url': 'https://github.com/example/project/pull/77#pullrequestreview-88'}
+    ))
+
+    pub = runner.invoke(cli.app, ['publish', run_dir.name], input='y\ny\n')
+    assert pub.exit_code == 0, pub.output
+    assert posted[0] == ('issue', 'example/project', 'Extract b helper', ['tech-debt'])
+    assert posted[1] == ('sub_issue', 'example/project', 412, 999)
+    assert posted[2][0] == 'review'
+    review_comments = posted[2][3]['comments']
+    assert any('Tracked in follow-up issue [#500](https://github.com/example/project/issues/500).' in c['body'] for c in review_comments)
+
+    # Re-running publish is idempotent and skips already published items.
+    posted.clear()
+    pub_again = runner.invoke(cli.app, ['publish', run_dir.name])
+    assert pub_again.exit_code == 0, pub_again.output
+    assert not posted
+    assert 'already published' in pub_again.output
+
+
+def test_command_access_modes_for_all_providers():
+    assert '--sandbox' in cli.command('codex', access='read-only')
+    codex_ro = cli.command('codex', access='read-only')
+    assert codex_ro[codex_ro.index('--sandbox') + 1] == 'read-only'
+    codex_rw = cli.command('codex', access='workspace-write-exec')
+    assert codex_rw[codex_rw.index('--sandbox') + 1] == 'workspace-write'
+
+    claude_ro = cli.command('claude', access='read-only')
+    assert claude_ro[claude_ro.index('--tools') + 1] == 'Read,Grep,Glob'
+    claude_w = cli.command('claude', access='workspace-write')
+    assert claude_w[claude_w.index('--tools') + 1] == 'Read,Grep,Glob,Edit,Write'
+    claude_we = cli.command('claude', access='workspace-write-exec')
+    assert claude_we[claude_we.index('--tools') + 1] == 'Read,Grep,Glob,Edit,Write,Bash'
+
+    agy_ro = cli.command('agy', access='read-only')
+    assert '--mode' in agy_ro and 'plan' in agy_ro
+    assert 'write_file(*)' in json.loads(agy_ro[agy_ro.index('--settings') + 1])['permissions']['deny']
+    agy_w = cli.command('agy', access='workspace-write')
+    assert '--mode' not in agy_w
+    deny_w = set(json.loads(agy_w[agy_w.index('--settings') + 1])['permissions']['deny'])
+    assert 'write_file(*)' not in deny_w and 'command(*)' in deny_w
+    agy_we = cli.command('agy', access='workspace-write-exec')
+    deny_we = set(json.loads(agy_we[agy_we.index('--settings') + 1])['permissions']['deny'])
+    assert 'write_file(*)' not in deny_we and 'command(*)' not in deny_we and 'mcp(*)' in deny_we
+
+
+def test_fix_runs_in_isolated_worktree_and_exports_patch_and_branch(monkeypatch, tmp_path):
+    repo = tmp_path / 'repo'
+    cli.git(tmp_path, 'init', '-b', 'main', str(repo))
+    cli.git(repo, 'config', 'user.name', 'Test')
+    cli.git(repo, 'config', 'user.email', 'test@example.com')
+    app_file = repo / 'app.py'
+    app_file.write_text('value = 1\nother = 1\n')
+    cli.git(repo, 'add', 'app.py')
+    cli.git(repo, 'commit', '-m', 'Base')
+    app_file.write_text('value = 10\nother = 20\n')
+
+    state = tmp_path / 'state'
+    monkeypatch.setattr(cli, 'CONFIG', tmp_path / 'config')
+    monkeypatch.setattr(cli, 'STATE', state)
+
+    reviewer_reply = json.dumps({
+        'summary': 'Found two issues.',
+        'findings': [
+            {'category': 'correctness', 'path': 'app.py', 'line': 1, 'severity': 'high',
+             'title': 'Fix value', 'evidence': 'value is 10.', 'recommendation': 'Set value to 2.'},
+            {'category': 'maintainability', 'path': 'app.py', 'line': 2, 'severity': 'low',
+             'title': 'Follow-up cleanup', 'evidence': 'other is 20.', 'recommendation': 'Set other to 2.'},
+        ],
+    })
+    triage_reply = json.dumps({
+        'scope_summary': 'In scope.',
+        'decisions': [
+            {'finding_number': 1, 'disposition': 'fix_now', 'reason': 'Must fix.'},
+            {'finding_number': 2, 'disposition': 'follow_up_issue', 'reason': 'Defer.', 'issue_index': 1},
+        ],
+        'follow_up_issues': [
+            {'title': 'Cleanup other', 'body': 'Later.', 'labels': []},
+        ],
+    })
+
+    roles_by_prompt = {p.read_text().splitlines()[0]: p.stem for p in (cli.ROOT/'agents').glob('*.md')}
+    real_run = subprocess.run
+    fix_calls = []
+
+    def fake_run(args, **kwargs):
+        if args[0] not in ('codex', 'claude'):
+            return real_run(args, **kwargs)
+        prompt = kwargs['input']
+        role = roles_by_prompt[prompt.splitlines()[0]]
+        if role == 'scope-triage':
+            return subprocess.CompletedProcess(args, 0, stdout=triage_reply, stderr='')
+        if role == 'fixer':
+            fix_calls.append((args, prompt))
+            worktree = kwargs['cwd']
+            assert worktree != repo and worktree.name == 'worktree'
+            target = worktree / 'app.py'
+            assert target.read_text() == 'value = 10\nother = 20\n'
+            if 'Fix value' in prompt:
+                assert 'Follow-up cleanup' not in prompt
+                target.write_text('value = 2\nother = 20\n')
+                reply = {'summary': 'Fixed value and ran pytest.', 'fixes': [
+                    {'finding_number': 1, 'status': 'fixed', 'explanation': 'Set value to 2.'},
+                ]}
+            else:
+                assert 'Follow-up cleanup' in prompt
+                target.write_text('value = 10\nother = 2\n')
+                reply = {'summary': 'Fixed follow-up.', 'fixes': [
+                    {'finding_number': 2, 'status': 'fixed', 'explanation': 'Set other to 2.'},
+                ]}
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(reply), stderr='')
+        return subprocess.CompletedProcess(args, 0, stdout=reviewer_reply, stderr='')
+
+    monkeypatch.setattr(subprocess, 'run', fake_run)
+    runner = CliRunner()
+    rev = runner.invoke(cli.app, ['review', '--repo', str(repo), '--base', 'main', '--agent', 'reviewer'])
+    assert rev.exit_code == 0, rev.output
+    (run_dir,) = state.iterdir()
+
+    # Default fix: only fix_now finding #1, with shell enabled, exports fix.patch without touching repo.
+    fixed = runner.invoke(cli.app, ['fix', run_dir.name, '--provider', 'claude'])
+    assert fixed.exit_code == 0, fixed.output
+    assert app_file.read_text() == 'value = 10\nother = 20\n'
+    assert fix_calls[0][0][fix_calls[0][0].index('--tools') + 1] == 'Read,Grep,Glob,Edit,Write,Bash'
+    (fix_dir,) = (run_dir / 'fixes').iterdir()
+    assert not (fix_dir / 'worktree').exists()
+    patch_text = (fix_dir / 'fix.patch').read_text()
+    assert '-value = 10' in patch_text and '+value = 2' in patch_text
+    assert 'Fixed value and ran pytest.' in (fix_dir / 'fixer.md').read_text()
+
+    # Explicit --finding 2 with --no-shell and --branch creates a local branch without switching main.
+    branched = runner.invoke(
+        cli.app, ['fix', run_dir.name, '--provider', 'claude', '--finding', '2', '--no-shell', '--branch', 'fix/cleanup'],
+    )
+    assert branched.exit_code == 0, branched.output
+    assert fix_calls[1][0][fix_calls[1][0].index('--tools') + 1] == 'Read,Grep,Glob,Edit,Write'
+    assert cli.git(repo, 'branch', '--show-current') == 'main'
+    assert 'other = 2' in cli.git(repo, 'show', 'fix/cleanup:app.py')
+    assert app_file.read_text() == 'value = 10\nother = 20\n'

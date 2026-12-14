@@ -38,7 +38,10 @@ loads configuration from it.
 
 ## Choose review agents
 
-By default, `harness review` runs `reviewer` and `security`. For Taranis AI,
+By default, `harness review` runs `reviewer` and `security` in parallel, then
+runs `scope-triage` to check PR scope against the stated requirements, group
+out-of-scope findings into follow-up issue drafts, and filter duplicates. Pass
+`--no-triage` to skip the stage-2 triage step. For Taranis AI,
 changes to database or worker write paths also select `database-concurrency`.
 Changes to APIs, shared schemas, or their consumers select `api-compatibility`.
 Use `tester` when you want a dedicated review of coverage and edge cases.
@@ -137,7 +140,7 @@ agents:
 ```
 
 Each role in `workflows/review.yaml` (`reviewer`, `security`, `tester`,
-`database-concurrency`, `api-compatibility`) can take a provider name or a
+`database-concurrency`, `api-compatibility`, `scope-triage`, and `fixer`) can take a provider name or a
 mapping with `provider` and `model`. Omit `provider` to use `default_provider`,
 and omit `model` to use the provider CLI's configured default model. There is no
 global `default_model` setting, so to pin a specific model across all roles,
@@ -175,16 +178,25 @@ response, the combined report includes its text under that reviewer's result.
 
 For a PR with findings on lines in the diff, the harness writes
 `github-inline.md` for reading and `github-inline.json` for creating a pending
-GitHub review. To get a separate, resolvable thread for each inline finding:
+GitHub review. When `scope-triage` proposes follow-up issues, the harness also
+writes `github-issues.md` and `github-issues.json`.
 
-1. Inspect the findings in the Markdown draft. The file links open the exact
-   reviewed lines and **Open PR diff** opens the current comparison.
-2. Copy the `gh api` command from the last line of the terminal output and run
-   it. The same command is at the top of `github-inline.md`. It uploads
-   the JSON as a pending review on the reviewed commit. Findings outside the
-   diff go in the review summary.
-3. Open **Files changed** on GitHub, inspect or edit the pending comments, and
-   submit the review when ready.
+To publish follow-up issues (including GitHub sub-issues when a parent issue is
+linked to the PR) and the pending PR review interactively with `[y/N/e/q]`
+prompts:
+
+```sh
+harness publish <run-id>
+```
+
+Use `--issues-only` or `--review-only` to publish only one part. Published items
+are recorded in `published.json` so re-running `harness publish` skips anything
+already posted. When follow-up issues are created before the pending PR review,
+`[Follow-up]` inline comments automatically link to the newly created issue
+numbers.
+
+You can also still copy the `gh api` command from `github-inline.md` to upload
+the pending review manually.
 
 Pasting the whole Markdown draft into GitHub's review summary creates a single
 body comment. To add threads manually, use **Open PR diff** and click **+**
@@ -210,11 +222,57 @@ context: >-
   Describe the stack and the cross-cutting constraints reviewers must know.
 ```
 
-Agent prompts live under `agents/`. The shared workflow in `workflows/review.yaml`
-lists the default roles under `agents` and additional roles under
-`optional_agents`. To select an optional role automatically, list its Git
-pathspecs under `review_paths` in the project profile. Any workflow role can
-also be selected with `--agent`, including in repositories without a profile.
+## Adding more roles
+
+Adding a new review role requires no Python code changes:
+
+1. **Create a prompt file** under `agents/<role-name>.md` (use `kebab-case`,
+   for example `agents/performance.md`). Describe the role's focus and what it
+   should check; the harness appends the project context, diff, PR discussion,
+   and structured JSON output schema automatically.
+2. **Register the role** in `workflows/review.yaml`:
+   - under `agents:` to run it on every review by default, or
+   - under `optional_agents:` to select it on demand with `--agent <role-name>`
+     or automatically via path rules.
+3. **(Optional) Auto-activate by changed paths:** Add Git pathspecs for the role
+   under `review_paths:` in a repository profile (`projects/<name>/config.yaml`).
+4. **(Optional) Assign a provider or model:** Configure `agents:<role-name>:` in
+   `~/.config/dev-harness/config.yaml`.
+
+The workflow supports three role types:
+
+- **Stage-1 review roles** (`agents` and `optional_agents`): Read-only reviewers
+  that run in parallel and return structured findings.
+- **Stage-2 triage role** (`triage: scope-triage`): Runs after stage 1 to check
+  PR scope, classify findings (`fix_now`, `follow_up_issue`, `drop`), and draft
+  follow-up issues.
+- **Write role** (`fixer: fixer`): Runs via `harness fix <run-id>` in an
+  isolated Git worktree to apply fixes and export a patch or local branch.
+
+Built-in finding categories are `correctness`, `security`, `concurrency`,
+`performance`, `compatibility`, `coverage`, and `maintainability`. If a new
+review role needs an additional category, extend `Finding.category` in
+`src/harness/reports.py`.
+
+## Fix findings in an isolated worktree
+
+To let the `fixer` write role address `fix_now` findings from a saved review
+without modifying your active checkout:
+
+```sh
+harness fix <run-id>
+harness fix <run-id> --finding 1 --finding 3
+harness fix <run-id> --branch fix/pr-1325
+harness fix <run-id> --no-shell
+```
+
+`harness fix` creates a temporary Git worktree (replaying local tracked edits
+or fetching the PR head), runs `fixer` with workspace write permissions and
+test execution enabled by default (`--no-shell` restricts it to file edits),
+and exports `fix.patch` plus `fixer.md` under `<run-dir>/fixes/`. Nothing is
+pushed automatically; apply the patch locally with `git apply`, or pass
+`--branch` to commit the fix onto a new local branch (for example, as a
+sub-branch targeting a colleague's PR branch).
 
 ## Next steps
 
@@ -224,7 +282,7 @@ also be selected with `--agent`, including in repositories without a profile.
    combined reports.
 4. Adjust the shared agent prompts and project context from that evidence.
 
-Automated fix loops and editor integrations are future work.
+Editor integrations are future work.
 
 ## Scope and limitations
 
@@ -233,11 +291,13 @@ locally. Reviews include tracked staged, unstaged and branch changes relative
 to the merge base, but not untracked files. Keep the checkout stable while a
 review runs.
 
-Prompts and diffs are streamed to providers through stdin. Codex requests a
-read-only sandbox. Claude restricts built-in tools. Antigravity runs in plan
-mode, requests its terminal sandbox, and denies file writes, shell commands,
-web access, and MCP tools for the session. Local permissions, plugins, and
-hooks can affect tool access.
+Prompts and diffs are streamed to providers through stdin. For review and triage
+roles, Codex requests a read-only sandbox, Claude restricts built-in tools to
+read-only inspection, and Antigravity runs in plan mode inside its terminal
+sandbox with file writes, shell commands, web access, and MCP tools denied. For
+`harness fix`, the fixer runs in an isolated temporary Git worktree with
+workspace write access (and test execution enabled unless `--no-shell` is set).
+Local permissions, plugins, and hooks can affect tool access.
 Only use trusted repositories and agent configurations, and verify effective
 permissions before use. Source, PR discussion and private prompts may be
 transmitted to the selected provider. Existing subscription eligibility and

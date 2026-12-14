@@ -6,7 +6,9 @@ from typer.testing import CliRunner
 
 from harness import cli
 from harness.checkpoints import ReviewRun, outstanding_findings
-from harness.reports import Finding, ReviewerResult, parse_review, render_combined_report, render_github_review
+from harness.reports import (
+    Finding, ReviewerResult, TriageResult, parse_review, parse_triage, render_combined_report, render_github_review,
+)
 
 
 def test_resume_and_follow_up_across_local_edits(monkeypatch, tmp_path):
@@ -140,3 +142,40 @@ def test_follow_up_distinguishes_new_still_open_and_unverified_findings():
     uncertain = parse_review(json.dumps(response), 1)
     assert uncertain is not None
     assert render_github_review([result.model_copy(update={'review': uncertain})], github_blob_url='') is None
+
+
+def test_triage_validation_and_outstanding_findings_filtering():
+    f1 = Finding.model_validate_json(json.dumps({
+        'category': 'correctness', 'path': 'a.py', 'line': 1, 'severity': 'high',
+        'title': 'Real bug', 'evidence': 'Breaks flow.', 'recommendation': 'Fix it.',
+    }))
+    f2 = f1.model_copy(update={'line': 2, 'title': 'Pre-existing cleanup'})
+    f3 = f1.model_copy(update={'line': 3, 'title': 'Nitpick'})
+    review = parse_review(json.dumps({'summary': 'Checked.', 'findings': [f.model_dump(mode='json') for f in (f1, f2, f3)]}))
+    result = ReviewerResult(role='reviewer', provider_label='codex', ok=True, report='', review=review)
+
+    invalid = json.dumps({
+        'scope_summary': 'In scope.',
+        'decisions': [
+            {'finding_number': 1, 'disposition': 'follow_up_issue', 'reason': 'Missing issue_index.'},
+        ],
+        'follow_up_issues': [],
+    })
+    assert parse_triage(invalid, 1) is None
+
+    valid = json.dumps({
+        'scope_summary': 'Mostly in scope.',
+        'decisions': [
+            {'finding_number': 1, 'disposition': 'fix_now', 'reason': 'Introduced here.'},
+            {'finding_number': 2, 'disposition': 'follow_up_issue', 'reason': 'Pre-existing.', 'issue_index': 1},
+            {'finding_number': 3, 'disposition': 'drop', 'reason': 'Nitpick.'},
+        ],
+        'follow_up_issues': [
+            {'title': 'Cleanup helper', 'body': 'Refactor pre-existing helper.', 'labels': ['cleanup'], 'parent_issue': 42},
+        ],
+    })
+    triage = parse_triage(valid, 3)
+    assert triage is not None
+    triage_result = TriageResult(role='scope-triage', provider_label='codex', ok=True, report='', triage=triage)
+    run = ReviewRun(repo='.', base='main', pr=None, provider='')
+    assert outstanding_findings(run, {'reviewer': result}, triage_result) == {'reviewer': [f1]}

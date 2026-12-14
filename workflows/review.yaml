@@ -5,3 +5,5 @@ optional_agents:
   - tester
   - database-concurrency
   - api-compatibility
+triage: scope-triage
+fixer: fixer

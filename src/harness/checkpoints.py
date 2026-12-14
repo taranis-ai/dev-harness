@@ -5,7 +5,9 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from harness.reports import Finding, FollowUpOutput, ReviewerResult, consolidated_findings
+from harness.reports import (
+    Finding, FollowUpOutput, ReviewerResult, TriageResult, consolidated_findings, triage_decisions_map,
+)
 
 
 class ReviewRun(BaseModel):
@@ -17,6 +19,7 @@ class ReviewRun(BaseModel):
     pr_url: str = ''
     parent: str = ''
     previous: dict[str, list[Finding]] = {}
+    triage: bool = True
 
 
 class Checkpoint(BaseModel):
@@ -63,14 +66,36 @@ def save_result(directory: Path, result: ReviewerResult):
 def saved_results(directory: Path) -> dict[str, ReviewerResult]:
     results = {}
     for path in sorted((directory / 'checkpoints').glob('*.json')):
+        if path.name == 'triage.json':
+            continue
         result = ReviewerResult.model_validate_json(path.read_bytes())
         results[result.role] = result
     return results
 
 
-def outstanding_findings(run: ReviewRun, results: dict[str, ReviewerResult]) -> dict[str, list[Finding]]:
+def save_triage(directory: Path, result: TriageResult):
+    path = directory / 'checkpoints' / 'triage.json'
+    temporary = path.with_suffix('.tmp')
+    temporary.write_text(result.model_dump_json(), encoding='utf-8')
+    temporary.replace(path)
+
+
+def saved_triage(directory: Path) -> TriageResult | None:
+    path = directory / 'checkpoints' / 'triage.json'
+    if not path.is_file():
+        return None
+    return TriageResult.model_validate_json(path.read_bytes())
+
+
+def outstanding_findings(
+    run: ReviewRun, results: dict[str, ReviewerResult], triage: TriageResult | None = None,
+) -> dict[str, list[Finding]]:
     previous: dict[str, list[Finding]] = {}
-    for item in consolidated_findings(list(results.values())):
+    decisions = triage_decisions_map(triage)
+    for number, item in enumerate(consolidated_findings(list(results.values())), 1):
+        decision = decisions.get(number)
+        if decision and decision.disposition in ('drop', 'follow_up_issue'):
+            continue
         previous.setdefault(item.roles[0], []).append(item.finding)
     for role, findings in run.previous.items():
         result = results.get(role)

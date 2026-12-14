@@ -9,6 +9,9 @@ query($owner: String!, $name: String!, $pr: Int!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $pr) {
       title body url headRefOid
+      closingIssuesReferences(first: 10) {
+        nodes { number title body url }
+      }
       reviewThreads(first: 100, after: $endCursor) {
         nodes { isResolved isOutdated comments(first: 1) { nodes { id } } }
         pageInfo { hasNextPage endCursor }
@@ -25,6 +28,31 @@ def github_pages(endpoint, *args):
         text=True, capture_output=True, stdin=subprocess.DEVNULL, check=True, timeout=60,
     )
     return json.loads(result.stdout)
+
+
+def github_post(endpoint, payload):
+    result = subprocess.run(
+        ['gh', 'api', '--hostname', 'github.com', '--method', 'POST', endpoint, '--input', '-'],
+        text=True, input=json.dumps(payload, ensure_ascii=False), capture_output=True, check=True, timeout=60,
+    )
+    return json.loads(result.stdout) if result.stdout.strip() else {}
+
+
+def create_github_issue(repository, title, body, labels=None):
+    payload = {'title': title, 'body': body}
+    if labels:
+        payload['labels'] = list(labels)
+    created = github_post(f'repos/{repository}/issues', payload)
+    return {'number': created['number'], 'id': created['id'], 'url': created['html_url']}
+
+
+def link_sub_issue(repository, parent_number, sub_issue_id):
+    return github_post(f'repos/{repository}/issues/{parent_number}/sub_issues', {'sub_issue_id': sub_issue_id})
+
+
+def create_pending_review(repository, pr, payload):
+    created = github_post(f'repos/{repository}/pulls/{pr}/reviews', payload)
+    return {'id': created.get('id'), 'url': created.get('html_url', '')}
 
 
 def fetch_pr_diff_ranges(repository, pr, head):
@@ -79,8 +107,19 @@ def fetch_pr_discussion(repository, pr):
     comments = github_pages(f'{endpoint}/issues/{pr}/comments?per_page=100')
     reviews = github_pages(f'{endpoint}/pulls/{pr}/reviews?per_page=100')
     inline = github_pages(f'{endpoint}/pulls/{pr}/comments?per_page=100')
+    linked_issues = [
+        {
+            'number': issue['number'],
+            'title': issue.get('title') or '',
+            'body': issue.get('body') or '',
+            'url': issue.get('url') or '',
+        }
+        for issue in (pull.get('closingIssuesReferences') or {}).get('nodes') or []
+        if issue and issue.get('number') is not None
+    ]
     return {
         'title': pull['title'], 'body': pull['body'], 'url': pull['url'], 'head': pull['headRefOid'],
+        'linked_issues': linked_issues,
         'comments': [comment_context(item, 'created_at', 'updated_at') for page in comments for item in page],
         'reviews': [
             comment_context(item, 'id', 'state', 'submitted_at', 'commit_id')

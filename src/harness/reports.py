@@ -1,5 +1,6 @@
 import hashlib
 import json
+import shlex
 from collections.abc import Iterator
 from enum import StrEnum
 from pathlib import PurePosixPath
@@ -78,6 +79,89 @@ class ReviewerResult(BaseModel):
     review: FollowUpOutput | ReviewOutput | None
 
 
+class TriageDecision(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+
+    finding_number: int = Field(gt=0, description='1-based number of the consolidated finding from stage 1')
+    disposition: Literal['fix_now', 'follow_up_issue', 'drop']
+    reason: str = Field(min_length=1, description='Short explanation for this disposition')
+    issue_index: int | None = Field(
+        default=None, gt=0, description='For follow_up_issue, 1-based position in follow_up_issues',
+    )
+
+
+class OutOfScopeChange(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+
+    path: str = Field(min_length=1)
+    description: str = Field(min_length=1)
+    recommendation: str = Field(min_length=1)
+
+
+class FollowUpIssueDraft(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+
+    title: str = Field(min_length=1)
+    body: str = Field(min_length=1)
+    labels: list[str] = Field(default_factory=list)
+    parent_issue: int | None = Field(default=None, gt=0)
+
+
+class TriageOutput(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+
+    scope_summary: str = Field(min_length=1, description='Overall assessment of whether the change stays in scope')
+    decisions: list[TriageDecision]
+    out_of_scope_changes: list[OutOfScopeChange] = Field(default_factory=list)
+    follow_up_issues: list[FollowUpIssueDraft] = Field(default_factory=list)
+
+    @model_validator(mode='after')
+    def check_issue_references(self):
+        for decision in self.decisions:
+            if (decision.disposition == 'follow_up_issue') != (decision.issue_index is not None):
+                raise ValueError('Each follow_up_issue decision must reference an entry in follow_up_issues.')
+            if decision.issue_index is not None and decision.issue_index > len(self.follow_up_issues):
+                raise ValueError('A decision refers to an issue outside follow_up_issues.')
+        return self
+
+
+class TriageResult(BaseModel):
+    role: str
+    provider_label: str
+    ok: bool
+    report: str
+    triage: TriageOutput | None
+
+
+TRIAGE_INSTRUCTIONS = (
+    '\nReturn only a JSON object following this schema. '
+    'Return exactly one decision per numbered finding (1..N). Use an empty decisions list when there are no findings. '
+    'Group related follow_up_issue findings into a single follow_up_issues entry via issue_index. '
+    'If linked parent issues are provided and a follow-up belongs under one of them as a sub-issue, set parent_issue to its number.\n'
+)
+
+
+class FixItem(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+
+    finding_number: int = Field(gt=0, description='1-based number of the assigned finding')
+    status: Literal['fixed', 'skipped', 'needs_clarification']
+    explanation: str = Field(min_length=1, description='What was changed or why it was skipped')
+
+
+class FixOutput(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+
+    summary: str = Field(min_length=1, description='Summary of applied changes and tests/checks run')
+    fixes: list[FixItem]
+
+
+FIX_INSTRUCTIONS = (
+    '\nAfter editing files in the worktree (and running relevant tests if permitted), return only a JSON object '
+    'following this schema. Return exactly one entry per assigned finding number. Do not run git commit or git push.\n'
+)
+
+
 def review_format(previous: list[Finding]) -> str:
     if not previous:
         return REVIEW_INSTRUCTIONS + json.dumps(ReviewOutput.model_json_schema())
@@ -104,6 +188,66 @@ def parse_review(output: str, previous_count: int = 0) -> ReviewOutput | None:
         return review
     except ValidationError:
         return None
+
+
+def triage_format(items: list['ConsolidatedFinding'], linked_issues: list[dict] | None = None) -> str:
+    numbered = {
+        number: {
+            **item.finding.model_dump(mode='json'),
+            'reviewers': list(item.roles),
+            'previously_open': item.previously_open,
+        }
+        for number, item in enumerate(items, 1)
+    }
+    sections = [
+        TRIAGE_INSTRUCTIONS + json.dumps(TriageOutput.model_json_schema()),
+        '\nConsolidated stage-1 findings (JSON):\n' + json.dumps(numbered, ensure_ascii=False),
+    ]
+    if linked_issues:
+        sections.append('\nLinked GitHub issues (JSON):\n' + json.dumps(linked_issues, ensure_ascii=False))
+    return '\n'.join(sections) + '\n'
+
+
+def parse_triage(output: str, finding_count: int) -> TriageOutput | None:
+    lines = output.strip().splitlines()
+    if len(lines) >= 3 and lines[0] in ('```json', '```') and lines[-1] == '```':
+        output = '\n'.join(lines[1:-1])
+    try:
+        triage = TriageOutput.model_validate_json(output)
+    except ValidationError:
+        return None
+    if sorted(decision.finding_number for decision in triage.decisions) != list(range(1, finding_count + 1)):
+        return None
+    return triage
+
+
+def render_triage(triage: TriageOutput) -> str:
+    sections = ['# Scope summary', triage.scope_summary]
+    if triage.out_of_scope_changes:
+        changes = [
+            f'- `{change.path}`: {change.description} (**Recommendation:** {change.recommendation})'
+            for change in triage.out_of_scope_changes
+        ]
+        sections.extend(['# Out-of-scope changes in diff', '\n'.join(changes)])
+    if triage.decisions:
+        lines = []
+        for decision in sorted(triage.decisions, key=lambda item: item.finding_number):
+            suffix = f' (Issue #{decision.issue_index})' if decision.issue_index else ''
+            lines.append(f'- Finding #{decision.finding_number}: `{decision.disposition}`{suffix} — {decision.reason}')
+        sections.extend(['# Decisions', '\n'.join(lines)])
+    if triage.follow_up_issues:
+        issue_blocks = []
+        for idx, draft in enumerate(triage.follow_up_issues, 1):
+            header = f'## Follow-up issue {idx}: {draft.title}'
+            meta = []
+            if draft.parent_issue:
+                meta.append(f'Sub-issue of #{draft.parent_issue}')
+            if draft.labels:
+                meta.append('Labels: ' + ', '.join(f'`{label}`' for label in draft.labels))
+            meta_line = (' · '.join(meta) + '\n\n') if meta else ''
+            issue_blocks.append(f'{header}\n\n{meta_line}{draft.body}')
+        sections.extend(['# Follow-up issue drafts', '\n\n'.join(issue_blocks)])
+    return '\n\n'.join(sections).strip() + '\n'
 
 
 def location_link(finding: Finding, url: str) -> str:
@@ -164,16 +308,47 @@ def consolidated_findings(reports: list[ReviewerResult]) -> Iterator[Consolidate
         yield ConsolidatedFinding(highest.finding, reviewers, any(item.previously_open for item in matches))
 
 
-def render_combined_report(reports: list[ReviewerResult], *, github_blob_url: str = '', follow_up: bool = False) -> str:
+def triage_decisions_map(triage: TriageResult | None) -> dict[int, TriageDecision]:
+    if not triage or not triage.triage:
+        return {}
+    return {decision.finding_number: decision for decision in triage.triage.decisions}
+
+
+def follow_up_issue_marker(draft: FollowUpIssueDraft) -> str:
+    return f'_Follow-up issue: {draft.title}_'
+
+
+def render_combined_report(
+    reports: list[ReviewerResult], *, github_blob_url: str = '', follow_up: bool = False,
+    triage: TriageResult | None = None,
+) -> str:
+    decisions = triage_decisions_map(triage)
+    triage_output = triage.triage if triage else None
     finding_sections = []
     still_open = []
-    for finding, reviewers, previously_open in consolidated_findings(reports):
+    follow_up_sections = []
+    dropped_sections = []
+    for number, (finding, reviewers, previously_open) in enumerate(consolidated_findings(reports), 1):
         links = ', '.join(f'[{role}]({role}.md)' for role in reviewers)
+        decision = decisions.get(number)
+        if decision and decision.disposition == 'drop':
+            loc = source_location(finding, github_blob_url)
+            dropped_sections.append(f'- ~~{finding.title}~~ ({loc} · {links}) — {decision.reason}')
+            continue
+        if decision and decision.disposition == 'follow_up_issue' and triage_output and decision.issue_index:
+            draft = triage_output.follow_up_issues[decision.issue_index - 1]
+            section = (
+                render_finding(finding, links, github_blob_url=github_blob_url)
+                + f'\n\n**Triage:** Follow-up issue — {draft.title} ({decision.reason})'
+            )
+            follow_up_sections.append(section)
+            continue
         section = render_finding(finding, links, github_blob_url=github_blob_url)
         if previously_open:
             still_open.append(section)
         else:
             finding_sections.append(section)
+
     reviewer_sections = []
     for result in sorted(reports, key=lambda report: report.role):
         role = result.role
@@ -187,12 +362,34 @@ def render_combined_report(reports: list[ReviewerResult], *, github_blob_url: st
         else:
             body = review.summary
         reviewer_sections.append(f'## {role} ({provider}) — {status}\n\n[Individual report]({role}.md)\n\n{body}')
+    if triage is not None:
+        status = 'OK' if triage.ok else 'FAILED'
+        if triage.triage is not None:
+            body = triage.triage.scope_summary
+        else:
+            body = f'Unstructured response.\n\n{triage.report}' if triage.ok else triage.report
+        reviewer_sections.append(f'## {triage.role} ({triage.provider_label}) — {status}\n\n[Individual report]({triage.role}.md)\n\n{body}')
 
-    return '\n\n'.join([
-        '# New findings' if follow_up else '# Findings', *(finding_sections or ['No structured findings.']),
-        *(['# Still-open findings', *still_open] if still_open else []),
-        '# Reviewer results', *reviewer_sections,
-    ]).rstrip() + '\n'
+    parts = []
+    if triage_output is not None:
+        scope_lines = [triage_output.scope_summary]
+        if triage_output.out_of_scope_changes:
+            scope_lines.append('**Out-of-scope changes in diff:**\n' + '\n'.join(
+                f'- `{c.path}`: {c.description} (*{c.recommendation}*)' for c in triage_output.out_of_scope_changes
+            ))
+        parts.extend(['# Scope & Triage', '\n\n'.join(scope_lines)])
+    parts.extend([
+        '# New findings' if follow_up else '# Findings',
+        *(finding_sections or ['No structured findings.']),
+    ])
+    if still_open:
+        parts.extend(['# Still-open findings', *still_open])
+    if follow_up_sections:
+        parts.extend(['# Follow-up issues', *follow_up_sections])
+    if dropped_sections:
+        parts.extend(['# Dropped findings', '\n'.join(dropped_sections)])
+    parts.extend(['# Reviewer results', *reviewer_sections])
+    return '\n\n'.join(parts).rstrip() + '\n'
 
 
 def render_follow_up(previous: dict[str, list[Finding]], reports: list[ReviewerResult]) -> str:
@@ -208,8 +405,25 @@ def render_follow_up(previous: dict[str, list[Finding]], reports: list[ReviewerR
     return '\n\n'.join(sections)
 
 
-def render_github_review(reports: list[ReviewerResult], *, github_blob_url: str) -> str | None:
-    findings = [render_finding(item.finding, github_blob_url=github_blob_url) for item in consolidated_findings(reports)]
+def render_github_review(
+    reports: list[ReviewerResult], *, github_blob_url: str, triage: TriageResult | None = None,
+) -> str | None:
+    decisions = triage_decisions_map(triage)
+    triage_output = triage.triage if triage else None
+    findings = []
+    for number, item in enumerate(consolidated_findings(reports), 1):
+        decision = decisions.get(number)
+        if decision and decision.disposition == 'drop':
+            continue
+        rendered = render_finding(item.finding, github_blob_url=github_blob_url)
+        if decision and decision.disposition == 'follow_up_issue' and triage_output and decision.issue_index:
+            draft = triage_output.follow_up_issues[decision.issue_index - 1]
+            rendered = rendered.replace(
+                f'## {item.finding.severity.title()} — ',
+                f'## {item.finding.severity.title()} — [Follow-up] ',
+                1,
+            ) + f'\n\n{follow_up_issue_marker(draft)}'
+        findings.append(rendered)
     if findings:
         return '\n\n'.join(findings) + '\n'
     if any(isinstance(result.review, FollowUpOutput) and any(
@@ -223,20 +437,39 @@ def render_github_review(reports: list[ReviewerResult], *, github_blob_url: str)
 
 def inline_review_drafts(
     reports: list[ReviewerResult], *, pr_url: str, github_blob_url: str, diff_ranges: dict[str, list[tuple[int, int]]],
+    triage: TriageResult | None = None,
 ) -> tuple[str, dict] | None:
+    decisions = triage_decisions_map(triage)
+    triage_output = triage.triage if triage else None
     comments = []
     markdown_comments = []
     review_body = []
-    for item in consolidated_findings(reports):
+    for number, item in enumerate(consolidated_findings(reports), 1):
+        decision = decisions.get(number)
+        if decision and decision.disposition == 'drop':
+            continue
         finding = item.finding
+        follow_up_draft = None
+        if decision and decision.disposition == 'follow_up_issue' and triage_output and decision.issue_index:
+            follow_up_draft = triage_output.follow_up_issues[decision.issue_index - 1]
         if any(start <= finding.line <= end for start, end in diff_ranges.get(finding.path, [])):
             file_hash = hashlib.sha256(finding.path.encode()).hexdigest()
             diff_link = f'[Open PR diff]({pr_url}/files#diff-{file_hash}R{finding.line})'
-            body = f'**{finding.title}**\n\n{finding.evidence}\n\n{finding.recommendation}'
+            title = f'[Follow-up] {finding.title}' if follow_up_draft else finding.title
+            body = f'**{title}**\n\n{finding.evidence}\n\n{finding.recommendation}'
+            if follow_up_draft:
+                body += f'\n\n{follow_up_issue_marker(follow_up_draft)}'
             comments.append({'path': finding.path, 'line': finding.line, 'side': 'RIGHT', 'body': body})
             markdown_comments.append(f'{source_location(finding, github_blob_url)} · {diff_link}\n\n{body}')
         else:
-            review_body.append(render_finding(finding, github_blob_url=github_blob_url))
+            rendered = render_finding(finding, github_blob_url=github_blob_url)
+            if follow_up_draft:
+                rendered = rendered.replace(
+                    f'## {finding.severity.title()} — ',
+                    f'## {finding.severity.title()} — [Follow-up] ',
+                    1,
+                ) + f'\n\n{follow_up_issue_marker(follow_up_draft)}'
+            review_body.append(rendered)
     if not comments:
         return None
     sections = [
@@ -249,3 +482,114 @@ def inline_review_drafts(
         sections.extend(['# Review body', *review_body])
     payload = {'commit_id': github_blob_url.rsplit('/', 1)[1], 'comments': comments, 'body': '\n\n'.join(review_body)}
     return '\n\n'.join(sections) + '\n', payload
+
+
+def issue_drafts(triage: TriageResult | None, *, repository: str = '', run_id: str = '') -> tuple[str, list[dict]] | None:
+    if not triage or not triage.triage or not triage.triage.follow_up_issues:
+        return None
+    by_issue: dict[int, list[int]] = {}
+    for decision in triage.triage.decisions:
+        if decision.disposition == 'follow_up_issue' and decision.issue_index:
+            by_issue.setdefault(decision.issue_index, []).append(decision.finding_number)
+    drafts = []
+    blocks = ['# Follow-up issue drafts']
+    if run_id:
+        blocks.append(f'Publish interactively with `harness publish {run_id}`.')
+    for idx, draft in enumerate(triage.triage.follow_up_issues, 1):
+        entry = {
+            'id': f'issue-{idx}',
+            'title': draft.title,
+            'body': draft.body,
+            'labels': list(draft.labels),
+            'parent_issue': draft.parent_issue,
+            'finding_numbers': sorted(by_issue.get(idx, [])),
+            'marker': follow_up_issue_marker(draft),
+        }
+        drafts.append(entry)
+        meta = []
+        if draft.parent_issue:
+            meta.append(f'Sub-issue of #{draft.parent_issue}')
+        if draft.labels:
+            meta.append('Labels: ' + ', '.join(f'`{label}`' for label in draft.labels))
+        if entry['finding_numbers']:
+            meta.append('Findings: ' + ', '.join(f'#{n}' for n in entry['finding_numbers']))
+        block = [f'## {idx}. {draft.title}']
+        if meta:
+            block.append(' · '.join(meta))
+        block.append(draft.body)
+        if repository:
+            create_cmd = ['gh', 'issue', 'create', '--repo', repository, '--title', draft.title, '--body', draft.body]
+            for label in draft.labels:
+                create_cmd.extend(['--label', label])
+            block.append(f'```sh\n{shlex.join(create_cmd)}\n```')
+        blocks.append('\n\n'.join(block))
+    return '\n\n'.join(blocks).strip() + '\n', drafts
+
+
+def apply_published_issue_links(payload: dict, drafts: list[dict], published_issues: dict[str, dict]) -> dict:
+    """Replace follow-up issue placeholders in a pending review payload with created GitHub issue links."""
+    replacements = []
+    for draft in drafts:
+        published = published_issues.get(draft['id'])
+        marker = draft.get('marker')
+        if published and marker and published.get('number') and published.get('url'):
+            replacements.append((marker, f"Tracked in follow-up issue [#{published['number']}]({published['url']})."))
+    if not replacements:
+        return payload
+
+    def substitute(text: str) -> str:
+        for old, new in replacements:
+            text = text.replace(old, new)
+        return text
+
+    return {
+        **payload,
+        'body': substitute(payload.get('body', '')),
+        'comments': [{**comment, 'body': substitute(comment['body'])} for comment in payload.get('comments', [])],
+    }
+
+
+def fix_format(assigned: list[tuple[int, Finding]]) -> str:
+    numbered = {number: finding.model_dump(mode='json') for number, finding in assigned}
+    return (
+        FIX_INSTRUCTIONS
+        + json.dumps(FixOutput.model_json_schema())
+        + '\nAssigned findings to fix (JSON):\n'
+        + json.dumps(numbered, ensure_ascii=False)
+        + '\n'
+    )
+
+
+def parse_fix(output: str, expected_numbers: list[int]) -> FixOutput | None:
+    lines = output.strip().splitlines()
+    if len(lines) >= 3 and lines[0] in ('```json', '```') and lines[-1] == '```':
+        output = '\n'.join(lines[1:-1])
+    try:
+        fix = FixOutput.model_validate_json(output)
+    except ValidationError:
+        return None
+    if sorted(item.finding_number for item in fix.fixes) != sorted(expected_numbers):
+        return None
+    return fix
+
+
+def render_fix_report(
+    fix: FixOutput, assigned: list[tuple[int, Finding]], *, patch_path: str = '', branch: str = '',
+) -> str:
+    titles = {number: finding.title for number, finding in assigned}
+    sections = ['# Fix summary', fix.summary]
+    if fix.fixes:
+        lines = []
+        for item in sorted(fix.fixes, key=lambda entry: entry.finding_number):
+            title = titles.get(item.finding_number, f'Finding #{item.finding_number}')
+            status = item.status.replace('_', ' ').capitalize()
+            lines.append(f'- **#{item.finding_number} ({status})** — {title}: {item.explanation}')
+        sections.extend(['# Finding status', '\n'.join(lines)])
+    next_steps = []
+    if patch_path:
+        next_steps.append(f'- Apply locally: `git apply {shlex.quote(patch_path)}`')
+    if branch:
+        next_steps.append(f'- Local branch created: `{branch}`')
+    if next_steps:
+        sections.extend(['# Next steps', '\n'.join(next_steps)])
+    return '\n\n'.join(sections).strip() + '\n'
