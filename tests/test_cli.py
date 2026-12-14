@@ -1,5 +1,6 @@
 import hashlib
 import json
+import shlex
 import subprocess
 import sys
 
@@ -239,6 +240,7 @@ sys.exit({provider_exit})
         assert not draft_path.exists()
         assert not (run_dir / 'github-inline.md').exists()
         assert not (run_dir / 'github-inline.json').exists()
+        assert not (run_dir / 'github-comment.md').exists()
     else:
         assert f'GitHub draft: {draft_path}' in result.output
         draft = draft_path.read_text()
@@ -251,7 +253,8 @@ sys.exit({provider_exit})
         assert 'Keep the header and add the new text below it.' in draft
         assert '.md)' not in draft and 'pr-discussion.json' not in draft
         assert 'Provider received PR content.' not in draft
-        inline, body = (run_dir / 'github-inline.md').read_text().split('# Review body')
+        inline = (run_dir / 'github-inline.md').read_text()
+        body = (run_dir / 'github-comment.md').read_text()
         file_hash = hashlib.sha256(filename.encode()).hexdigest()
         assert f'https://github.com/example/project/pull/123/files#diff-{file_hash}R1' in inline
         assert location_link in inline
@@ -263,7 +266,11 @@ sys.exit({provider_exit})
         assert payload['commit_id'] == pr_head and 'event' not in payload
         assert (comment['path'], comment['side'], comment['line']) == (filename, 'RIGHT', 1)
         assert 'Keep the header and add the new text below it.' in comment['body']
-        assert payload['body'] == body.strip()
+        assert 'body' not in payload
+        assert '## Requested changes\n\n### Low — Update the reader' in body
+        assert '## Follow-ups' not in body
+        assert f'/blob/{pr_head}/caller.py#L12' in body
+        assert 'Support both formats.' in body
         command = f'gh api --hostname github.com --method POST repos/example/project/pulls/123/reviews --input {run_dir / "github-inline.json"}'
         assert result.output.splitlines()[-1] == command
         assert f'```sh\n{command}\n```' in inline
@@ -473,7 +480,7 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, 'fetch_pr_diff_ranges', lambda r, pr, h: {'app.py': [(1, 3)]})
 
     reviewer_reply = json.dumps({
-        'summary': 'Found three issues.',
+        'summary': 'Found four issues.',
         'findings': [
             {'category': 'correctness', 'path': 'app.py', 'line': 1, 'severity': 'high',
              'title': 'Wrong value for a', 'evidence': 'a is 10.', 'recommendation': 'Set a to 2.'},
@@ -481,6 +488,8 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
              'title': 'Refactor b helper', 'evidence': 'b is duplicated.', 'recommendation': 'Extract helper.'},
             {'category': 'maintainability', 'path': 'app.py', 'line': 3, 'severity': 'low',
              'title': 'Style nitpick', 'evidence': 'Spacing.', 'recommendation': 'Ignore.'},
+            {'category': 'compatibility', 'path': 'reader.py', 'line': 8, 'severity': 'medium',
+             'title': 'Update the reader', 'evidence': 'It still expects 1.', 'recommendation': 'Accept 2.'},
         ],
     })
     triage_reply = json.dumps({
@@ -489,6 +498,7 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
             {'finding_number': 1, 'disposition': 'fix_now', 'reason': 'Core requirement of #412.'},
             {'finding_number': 2, 'disposition': 'follow_up_issue', 'reason': 'Pre-existing cleanup.', 'issue_index': 1},
             {'finding_number': 3, 'disposition': 'drop', 'reason': 'Pure nitpick.'},
+            {'finding_number': 4, 'disposition': 'fix_now', 'reason': 'Affects the reader.'},
         ],
         'out_of_scope_changes': [
             {'path': 'app.py', 'description': 'Modified c outside #412.', 'recommendation': 'Revert c from this PR.'},
@@ -542,10 +552,11 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
     inline_payload = json.loads((run_dir / 'github-inline.json').read_text())
     assert len(inline_payload['comments']) == 1
     assert any(c['body'].startswith('**Wrong value for a**') for c in inline_payload['comments'])
-    assert '## Follow-ups' in inline_payload['body']
-    assert 'Refactor b helper' in inline_payload['body']
-    assert 'Style nitpick' not in inline_payload['body']
-    assert not any('Style nitpick' in c['body'] for c in inline_payload['comments'])
+    assert 'body' not in inline_payload
+    comment = (run_dir / 'github-comment.md').read_text()
+    assert comment.index('## Requested changes') < comment.index('## Follow-ups')
+    assert comment.count('Update the reader') == comment.count('Refactor b helper') == 1
+    assert 'Wrong value for a' not in comment and 'Style nitpick' not in comment
 
     drafts = json.loads((run_dir / 'github-issues.json').read_text())
     assert len(drafts) == 1 and drafts[0]['parent_issue'] == 412
@@ -555,7 +566,7 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
     (fix_report,) = (run_dir / 'fixes').glob('*/fixer.md')
     assert fix_report.read_text().startswith('# PR #77\n\n')
 
-    # Interactive publish: create sub-issue and pending review with linked issue number.
+    # A failed public comment can be retried after creating the issue and pending review.
     posted = []
     monkeypatch.setattr(cli, 'create_github_issue', lambda r, t, b, labels: (
         posted.append(('issue', r, t, labels)) or {'number': 500, 'id': 999, 'url': 'https://github.com/example/project/issues/500'}
@@ -565,12 +576,32 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
         posted.append(('review', r, pr, payload)) or {'id': 88, 'url': 'https://github.com/example/project/pull/77#pullrequestreview-88'}
     ))
 
-    pub = runner.invoke(cli.app, ['publish', run_dir.name], input='y\ny\n')
-    assert pub.exit_code == 0, pub.output
+    def reject_comment(repository, pr, body):
+        posted.append(('comment', repository, pr, body))
+        raise subprocess.CalledProcessError(1, 'gh', stderr='Comment failed')
+
+    monkeypatch.setattr(cli, 'create_pr_comment', reject_comment)
+    pub = runner.invoke(cli.app, ['publish', run_dir.name], input='y\ny\ny\n')
+    assert pub.exit_code == 1 and 'Comment failed' in pub.output
     assert posted[0] == ('issue', 'example/project', 'Extract b helper', ['tech-debt'])
     assert posted[1] == ('sub_issue', 'example/project', 412, 999)
-    assert posted[2][0] == 'review'
-    assert 'Tracked in follow-up issue [#500](https://github.com/example/project/issues/500).' in posted[2][3]['body']
+    assert posted[2] == ('review', 'example/project', 77, inline_payload)
+    assert posted[3][:3] == ('comment', 'example/project', 77)
+    body = posted[3][3]
+    assert body in pub.output and '# PR #77' not in body
+    assert '[#500 — Extract b helper](https://github.com/example/project/issues/500)' in body
+    assert f'/blob/{pr_head}/app.py#L2' in body
+    assert 'Proposed follow-up' not in body
+
+    posted.clear()
+    monkeypatch.setattr(cli, 'create_pr_comment', lambda r, pr, body: (
+        posted.append(('comment', r, pr, body)) or {'id': 89, 'url': 'https://github.com/example/project/pull/77#issuecomment-89'}
+    ))
+    retry = runner.invoke(cli.app, ['publish', run_dir.name], input='y\n')
+    assert retry.exit_code == 0, retry.output
+    assert posted == [('comment', 'example/project', 77, body)]
+    saved = json.loads((run_dir / 'published.json').read_text())
+    assert saved['comment'] == {'id': 89, 'url': 'https://github.com/example/project/pull/77#issuecomment-89'}
 
     # Re-running publish is idempotent and skips already published items.
     posted.clear()
@@ -578,6 +609,62 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
     assert pub_again.exit_code == 0, pub_again.output
     assert not posted
     assert 'already published' in pub_again.output
+
+
+def test_publish_saved_drafts_independently(monkeypatch, tmp_path):
+    monkeypatch.setattr(cli, 'STATE', tmp_path)
+    run_dir = tmp_path / 'saved'
+    run_dir.mkdir()
+    run = cli.ReviewRun(repo=tmp_path, base='main', pr=77, provider='', pr_url='https://github.com/example/project/pull/77')
+    runner = CliRunner()
+    args = ['publish', run_dir.name]
+    with cli.locked_run(run_dir, cli.Checkpoint(run=run, fingerprint='saved')):
+        busy = runner.invoke(cli.app, args)
+        assert busy.exit_code == 1 and 'already active' in busy.output
+
+    # Older runs stored the proposed issue and the summary in separate JSON files.
+    marker = '_Follow-up issue: Extract helper_'
+    (run_dir / 'github-issues.json').write_text(json.dumps([
+        {'id': 'issue-1', 'title': 'Extract helper', 'body': 'Remove duplication.', 'marker': marker},
+    ]))
+    (run_dir / 'github-inline.json').write_text(json.dumps({
+        'commit_id': 'abc',
+        'comments': [{'path': 'app.py', 'line': 1, 'side': 'RIGHT', 'body': 'Fix the reader.'}],
+        'body': f'## Follow-ups\n\n{marker}\n\n- Duplicate parser',
+    }))
+    posted = []
+    monkeypatch.setattr('harness.github.github_post', lambda endpoint, payload: (
+        posted.append((endpoint, payload)) or {'id': 90, 'html_url': 'https://github.com/example/project/pull/77#issuecomment-90'}
+    ))
+    assert runner.invoke(cli.app, [*args, '--review-only', '--comment-only']).exit_code == 2
+    issues = runner.invoke(cli.app, [*args, '--issues-only'], input='n\n')
+    assert issues.exit_code == 0 and 'Create issue' in issues.output
+    review = runner.invoke(cli.app, [*args, '--review-only'], input='n\n')
+    assert review.exit_code == 0 and 'Create pending review' in review.output
+    comment = runner.invoke(cli.app, [*args, '--comment-only'], input='\n')
+    assert comment.exit_code == 0 and 'Post this comment publicly' in comment.output
+    stopped = runner.invoke(cli.app, args, input='n\nq\n')
+    assert stopped.exit_code == 0 and 'Post this comment publicly' not in stopped.output
+    assert not posted
+
+    editor = tmp_path / 'edit draft.py'
+    editor.write_text(
+        'import sys\nfrom pathlib import Path\n'
+        'draft = Path(sys.argv[1])\n'
+        'draft.write_text(draft.read_text().replace("Duplicate parser", "Consolidate parsing"))\n'
+    )
+    monkeypatch.setenv('VISUAL', shlex.join([sys.executable, str(editor)]))
+    result = runner.invoke(cli.app, args, input='n\nn\ne\ny\n')
+    assert result.exit_code == 0, result.output
+    expected = '## Follow-ups\n\n**Proposed follow-up — Extract helper**\n\n- Consolidate parsing'
+    assert expected in result.output
+    assert posted == [('repos/example/project/issues/77/comments', {'body': expected})]
+
+    # A legacy pending review already included the summary when it was uploaded.
+    (run_dir / 'published.json').write_text(json.dumps({'issues': {}, 'review': {'id': 88}}))
+    legacy = runner.invoke(cli.app, [*args, '--comment-only'])
+    assert legacy.exit_code == 0 and 'Skipping PR comment' in legacy.output
+    assert len(posted) == 1
 
 
 def test_command_access_modes_for_all_providers():

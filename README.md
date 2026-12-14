@@ -176,33 +176,33 @@ or categories stay separate, as do ambiguous matches where a reviewer reports
 multiple findings with the same key. If a reviewer sends an unstructured
 response, the combined report includes its text under that reviewer's result.
 
-For a PR with findings to publish, the harness writes
-`github-inline.md` for reading and `github-inline.json` for creating a pending
-GitHub review. When `scope-triage` proposes follow-up issues, the harness also
-writes `github-issues.md` and `github-issues.json`.
-
-To publish follow-up issues (including GitHub sub-issues when a parent issue is
-linked to the PR) and the pending PR review interactively with `[y/N/e/q]`
-prompts:
+Run the interactive publisher from any directory.
 
 ```sh
 harness publish <run-id>
 ```
 
-Use `--issues-only` or `--review-only` to publish only one part. Published items
-are recorded in `published.json` so re-running `harness publish` skips anything
-already posted. Only findings that need changes in this PR can start inline threads.
-The review body groups deferred findings by follow-up issue in one section,
-with links to the affected source lines. If you create the issues first,
-the section links to them automatically. A review with only follow-ups
-has no inline threads.
+The harness prompts for each available action in order.
 
-You can also still copy the `gh api` command from `github-inline.md` to upload
-the pending review manually.
+1. **Follow-up issues** (`--issues-only`). Inspect or edit each proposal from
+   `github-issues.md` and `github-issues.json`. When a proposal identifies a
+   parent issue, the harness links the new issue as a sub-issue.
+2. **Pending review** (`--review-only`). Findings that require changes on lines
+   in the diff go into `github-inline.md` and `github-inline.json`. Inspect and
+   submit the inline threads from **Files changed** on GitHub. You can also
+   upload the pending review manually with the `gh api` command in the draft.
+3. **PR conversation comment** (`--comment-only`). The harness previews the full
+   text from `github-comment.md` with links to created issues. **Requested changes**
+   covers findings outside the diff. **Follow-ups** groups deferred findings
+   by issue, keeping skipped proposals under their titles. Confirming posts
+   the comment immediately, even while the inline review is pending.
 
-Pasting the whole Markdown draft into GitHub's review summary creates a single
-body comment. To add threads manually, use **Open PR diff** and click **+**
-beside each line.
+Press `y` to confirm, `n` or Enter to skip, or `q` to stop. Use `e` to edit an
+issue or the PR comment before confirming. The editor comes from `VISUAL`,
+then `EDITOR`, with `vim` as the fallback. To select a single action, pass one
+of the flags above. The harness records successful actions in
+`published.json` and skips them on retries. For older runs that already
+uploaded a review with its summary, the harness skips the separate comment.
 
 `github-review.md` contains all deduplicated findings as a single pasteable
 review and links to the source lines at the reviewed commit.

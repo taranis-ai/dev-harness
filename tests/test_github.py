@@ -2,7 +2,7 @@ import json
 import subprocess
 
 from harness.github import (
-    create_github_issue, create_pending_review, fetch_pr_diff_ranges, fetch_pr_discussion, link_sub_issue,
+    create_github_issue, create_pending_review, create_pr_comment, fetch_pr_diff_ranges, fetch_pr_discussion, link_sub_issue,
 )
 
 
@@ -76,6 +76,10 @@ def test_publish_github_helpers_post_expected_payloads(monkeypatch):
             return subprocess.CompletedProcess(args, 0, stdout=json.dumps({
                 'id': 77, 'html_url': 'https://github.com/example/project/pull/123#pullrequestreview-77',
             }))
+        if endpoint == 'repos/example/project/issues/123/comments':
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps({
+                'id': 78, 'html_url': 'https://github.com/example/project/pull/123#issuecomment-78',
+            }))
         raise AssertionError(endpoint)
 
     monkeypatch.setattr(subprocess, 'run', fake_run)
@@ -85,6 +89,9 @@ def test_publish_github_helpers_post_expected_payloads(monkeypatch):
     link_sub_issue('example/project', 412, 98765)
     review = create_pending_review('example/project', 123, {'commit_id': 'abc', 'comments': [], 'body': ''})
     assert review == {'id': 77, 'url': 'https://github.com/example/project/pull/123#pullrequestreview-77'}
+    comment = create_pr_comment('example/project', 123, 'Follow-ups for #500')
+    assert comment == {'id': 78, 'url': 'https://github.com/example/project/pull/123#issuecomment-78'}
     assert calls[0][1] == {'title': 'Follow-up title', 'body': 'Details', 'labels': ['tech-debt']}
     assert calls[1][1] == {'sub_issue_id': 98765}
     assert calls[2][1] == {'commit_id': 'abc', 'comments': [], 'body': ''}
+    assert calls[3][1] == {'body': 'Follow-ups for #500'}

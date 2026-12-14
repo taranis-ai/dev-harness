@@ -7,7 +7,7 @@ from typer.testing import CliRunner
 from harness import cli
 from harness.checkpoints import ReviewRun, outstanding_findings
 from harness.reports import (
-    Finding, ReviewerResult, ReviewOutput, Severity, TriageResult, inline_review_drafts, parse_review, parse_triage,
+    Finding, ReviewerResult, ReviewOutput, Severity, TriageResult, parse_review, parse_triage,
     render_combined_report, render_github_review,
 )
 
@@ -182,7 +182,7 @@ def test_triage_validation_and_outstanding_findings_filtering():
     assert outstanding_findings(run, {'reviewer': result}, triage_result) == {'reviewer': [f1]}
 
 
-def test_follow_ups_share_one_review_body_without_inline_threads():
+def test_follow_ups_share_one_pr_comment_without_a_pending_review(tmp_path):
     findings = [
         Finding(category='maintainability', path='a.py', line=line, severity=Severity('low'),
                 title=title, evidence='Duplicated logic.', recommendation='Extract helper.')
@@ -204,14 +204,14 @@ def test_follow_ups_share_one_review_body_without_inline_threads():
         },
     )
     url = 'https://github.com/example/project/blob/abc'
-    markdown, payload = inline_review_drafts(
-        [result], pr_url='https://github.com/example/project/pull/42', github_blob_url=url,
-        diff_ranges={'a.py': [(1, 3)]}, triage=triage,
-    )
-    assert payload['comments'] == []
-    assert '# Inline comments' not in markdown
-    assert payload['body'].count('Extract helpers') == 1
+    run = ReviewRun(repo=tmp_path, base='main', pr=42, provider='', pr_url='https://github.com/example/project/pull/42')
+    command = cli.write_reports(run, tmp_path, [result], url, run.pr_url, {'a.py': [(1, 3)]}, triage=triage)
+    assert command is None
+    assert not list(tmp_path.glob('github-inline.*'))
+    comment = (tmp_path / 'github-comment.md').read_text()
+    assert 'Requested changes' not in comment
+    assert comment.count('Extract helpers') == 1
     for finding in findings:
-        assert finding.title in payload['body']
-        assert f'{url}/a.py#L{finding.line}' in payload['body']
-    assert render_github_review([result], github_blob_url=url, triage=triage).strip() == payload['body']
+        assert finding.title in comment
+        assert f'{url}/a.py#L{finding.line}' in comment
+    assert (tmp_path / 'github-review.md').read_text() == comment

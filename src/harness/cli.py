@@ -23,11 +23,11 @@ from harness.checkpoints import (
     saved_results, saved_triage,
 )
 from harness.github import (
-    create_github_issue, create_pending_review, fetch_pr_diff_ranges, fetch_pr_discussion, link_sub_issue,
+    create_github_issue, create_pending_review, create_pr_comment, fetch_pr_diff_ranges, fetch_pr_discussion, link_sub_issue,
 )
 from harness.reports import (
     ReviewerResult, TriageResult, apply_published_issue_links, consolidated_findings, fix_format,
-    inline_review_drafts, issue_drafts, parse_fix, parse_review, parse_triage, render_combined_report,
+    github_review_drafts, issue_drafts, parse_fix, parse_review, parse_triage, render_combined_report,
     render_fix_report, render_follow_up, render_github_review, render_review, render_triage, review_format,
     triage_decisions_map, triage_format,
 )
@@ -613,6 +613,7 @@ def write_reports(run, run_dir, reports, github_blob_url, pr_url, diff_ranges, *
         issues_json_path.unlink(missing_ok=True)
 
     draft_command = None
+    comment_path = run_dir / 'github-comment.md'
     if pr_url:
         draft_path = run_dir / 'github-review.md'
         github_review = render_github_review(reports, github_blob_url=github_blob_url, triage=triage)
@@ -621,25 +622,29 @@ def write_reports(run, run_dir, reports, github_blob_url, pr_url, diff_ranges, *
             typer.echo(f'GitHub draft: {draft_path}')
         else:
             draft_path.unlink(missing_ok=True)
-        draft_command = write_inline_review(run_dir, reports, pr_url, github_blob_url, diff_ranges, triage=triage)
+        drafts = github_review_drafts(
+            reports, pr_url=pr_url, github_blob_url=github_blob_url, diff_ranges=diff_ranges or {}, triage=triage,
+        )
+        draft_command = write_inline_review(run_dir, pr_url, drafts)
+        if drafts.comment:
+            write_markdown(comment_path, drafts.comment + '\n', run.pr)
+            typer.echo(f'GitHub PR comment draft: {comment_path}')
+        else:
+            comment_path.unlink(missing_ok=True)
 
-    if issues_bundle or draft_command:
+    if issues_bundle or draft_command or comment_path.is_file():
         typer.echo(f'Publish interactively with: harness publish {run_dir.name}')
     return draft_command
 
 
-def write_inline_review(run_dir, reports, pr_url, github_blob_url, diff_ranges, *, triage=None):
+def write_inline_review(run_dir, pr_url, drafts):
     inline_path = run_dir / 'github-inline.md'
     payload_path = run_dir / 'github-inline.json'
-    drafts = inline_review_drafts(
-        reports, pr_url=pr_url, github_blob_url=github_blob_url, diff_ranges=diff_ranges or {}, triage=triage,
-    )
-    if not drafts:
+    if not drafts.inline_payload:
         inline_path.unlink(missing_ok=True)
         payload_path.unlink(missing_ok=True)
         return
-    markdown, payload = drafts
-    payload_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    payload_path.write_text(json.dumps(drafts.inline_payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     repository, number = pr_url.removeprefix('https://github.com/').rsplit('/pull/', 1)
     draft_command = shlex.join([
         'gh', 'api', '--hostname', 'github.com', '--method', 'POST',
@@ -648,8 +653,8 @@ def write_inline_review(run_dir, reports, pr_url, github_blob_url, diff_ranges, 
     write_markdown(
         inline_path,
         '# Create a pending GitHub review\n\nPaste this command in your terminal to create the pending review. '
-        'Inspect and submit them from **Files changed** when ready.\n\n'
-        f'```sh\n{draft_command}\n```\n\n{markdown}',
+        'Inspect and submit the inline comments from **Files changed** when ready.\n\n'
+        f'```sh\n{draft_command}\n```\n\n{drafts.inline_markdown}',
         int(number),
     )
     typer.echo(f'GitHub pending review: {inline_path}')
@@ -658,10 +663,12 @@ def write_inline_review(run_dir, reports, pr_url, github_blob_url, diff_ranges, 
 
 def load_published(run_dir: Path) -> dict:
     path = run_dir / 'published.json'
-    if not path.is_file():
-        return {'issues': {}, 'review': None}
-    data = json.loads(path.read_text(encoding='utf-8'))
-    return {'issues': data.get('issues', {}), 'review': data.get('review')}
+    data = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
+    data.setdefault('issues', {})
+    # Older uploads sent the summary with the pending review. Avoid posting it a second time.
+    if not data.get('review'):
+        data.setdefault('comment', None)
+    return data
 
 
 def save_published(run_dir: Path, data: dict):
@@ -673,24 +680,38 @@ def save_published(run_dir: Path, data: dict):
 
 def prompt_publish_choice(label: str, *, allow_edit: bool = False) -> str:
     options = '[y/N/e/q]' if allow_edit else '[y/N/q]'
-    valid = {'y', 'yes', 'n', 'no', '', 'q', 'quit'} | ({'e', 'edit'} if allow_edit else set())
+    valid = {'y', 'yes', 'n', 'no', ''} | ({'e', 'edit'} if allow_edit else set())
     while True:
         choice = typer.prompt(f'{label} {options}', default='n', show_default=False).strip().lower()
+        if choice in ('q', 'quit'):
+            typer.echo('Stopped publishing.')
+            raise typer.Exit()
         if choice in valid:
             return 'n' if choice == '' else choice[0]
         typer.echo(f'Please choose one of {options}.')
+
+
+def edit_draft(text: str) -> str:
+    editor = os.environ.get('VISUAL') or os.environ.get('EDITOR') or 'vim'
+    with tempfile.TemporaryDirectory(prefix='dev-harness-') as directory:
+        path = Path(directory) / 'draft.md'
+        path.write_text(text + '\n', encoding='utf-8')
+        subprocess.run([*shlex.split(editor), str(path)], check=True)
+        return path.read_text(encoding='utf-8').strip() or text
 
 
 @app.command()
 def publish(
     run_id: str,
     issues_only: Annotated[bool, typer.Option('--issues-only', help='Only publish follow-up issue drafts.')] = False,
-    review_only: Annotated[bool, typer.Option('--review-only', help='Only publish the pending PR review.')] = False,
+    review_only: Annotated[bool, typer.Option('--review-only', help='Only create the pending inline review.')] = False,
+    comment_only: Annotated[bool, typer.Option('--comment-only', help='Only post the PR conversation comment.')] = False,
 ):
-    """Interactively publish follow-up issues and pending PR reviews for a saved run."""
-    if issues_only and review_only:
-        raise typer.BadParameter('Choose either --issues-only or --review-only.')
+    """Confirm follow-up issues, a pending inline review and a public PR comment separately."""
+    if sum((issues_only, review_only, comment_only)) > 1:
+        raise typer.BadParameter('Choose only one of --issues-only, --review-only or --comment-only.')
     run_dir, checkpoint = previous_run(run_id)
+    pr = checkpoint.run.pr
     pr_url = checkpoint.run.pr_url
     repository = (
         pr_url.removeprefix('https://github.com/').rsplit('/pull/', 1)[0]
@@ -700,94 +721,129 @@ def publish(
         typer.echo('Publishing requires a github.com remote named origin.', err=True)
         raise typer.Exit(1)
 
-    issues_path = run_dir / 'github-issues.json'
-    inline_path = run_dir / 'github-inline.json'
-    drafts = json.loads(issues_path.read_text(encoding='utf-8')) if issues_path.is_file() else []
-    inline_payload = json.loads(inline_path.read_text(encoding='utf-8')) if inline_path.is_file() else None
-    has_issues = bool(drafts) and not review_only
-    has_review = bool(inline_payload and checkpoint.run.pr) and not issues_only
-    if not has_issues and not has_review:
-        typer.echo('No publishable drafts found for this run.')
-        return
+    try:
+        with locked_run(run_dir):
+            published = load_published(run_dir)
+            issues_path = run_dir / 'github-issues.json'
+            inline_path = run_dir / 'github-inline.json'
+            comment_path = run_dir / 'github-comment.md'
+            drafts = json.loads(issues_path.read_text(encoding='utf-8')) if issues_path.is_file() else []
+            payload = json.loads(inline_path.read_text(encoding='utf-8')) if inline_path.is_file() else {}
+            # Unpublished runs from before the split kept the summary in the pending review.
+            comment = payload.get('body', '')
+            if comment_path.is_file():
+                comment = comment_path.read_text(encoding='utf-8').removeprefix(f'# PR #{pr}\n\n').strip()
 
-    published = load_published(run_dir)
-    if has_issues:
-        for idx, draft in enumerate(drafts, 1):
-            draft_id = draft['id']
-            existing = published['issues'].get(draft_id)
-            if existing:
-                typer.echo(f'Skipping issue {idx} "{draft["title"]}" (already published: {existing["url"]})')
+            has_issues = drafts and not (review_only or comment_only)
+            has_review = pr and payload.get('comments') and not (issues_only or comment_only)
+            has_comment = pr and comment and not (issues_only or review_only)
+            if not (has_issues or has_review or has_comment):
+                typer.echo('No publishable drafts found for this run.')
+                return
+            if has_issues:
+                publish_issues(run_dir, repository, drafts, published)
+            if has_review:
+                # Early drafts also embedded follow-up issue references in individual threads.
+                if 'body' in payload:
+                    del payload['body']
+                    for item in payload['comments']:
+                        item['body'] = apply_published_issue_links(item['body'], drafts, published['issues'])
+                publish_pending_review(run_dir, repository, pr, payload, published)
+            if has_comment:
+                publish_pr_comment(run_dir, repository, pr, comment, drafts, published)
+    except (OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        detail = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else str(exc)
+        typer.echo(f'Could not publish run {run_id}: {detail}', err=True)
+        raise typer.Exit(1) from exc
+
+
+def publish_issues(run_dir, repository, drafts, published):
+    for idx, draft in enumerate(drafts, 1):
+        draft_id = draft['id']
+        existing = published['issues'].get(draft_id)
+        if existing:
+            typer.echo(f'Skipping issue {idx} "{draft["title"]}" (already published: {existing["url"]})')
+            continue
+        title = draft['title']
+        body = draft['body']
+        labels = draft.get('labels') or []
+        parent = draft.get('parent_issue')
+        while True:
+            target = f'Sub-issue of #{parent}' if parent else 'Issue'
+            typer.echo(f'\n--- [{idx}/{len(drafts)}] {target}: {title} ---')
+            if labels:
+                typer.echo('Labels: ' + ', '.join(labels))
+            typer.echo(body)
+            choice = prompt_publish_choice(f'Create {target.lower()} in {repository}?', allow_edit=True)
+            if choice == 'e':
+                lines = edit_draft(f'{title}\n\n{body}').splitlines()
+                title = lines[0].strip() or title
+                body = '\n'.join(lines[1:]).strip() or body
                 continue
-            title = draft['title']
-            body = draft['body']
-            labels = draft.get('labels') or []
-            parent = draft.get('parent_issue')
-            while True:
-                target = f'Sub-issue of #{parent}' if parent else 'Issue'
-                typer.echo(f'\n--- [{idx}/{len(drafts)}] {target}: {title} ---')
-                if labels:
-                    typer.echo('Labels: ' + ', '.join(labels))
-                typer.echo(body)
-                choice = prompt_publish_choice(f'Create {target.lower()} in {repository}?', allow_edit=True)
-                if choice == 'e':
-                    edited = typer.edit(f'{title}\n\n{body}\n')
-                    if edited and edited.strip():
-                        lines = edited.strip().splitlines()
-                        title = lines[0].strip() or title
-                        body = '\n'.join(lines[1:]).strip() or body
-                    continue
-                if choice == 'q':
-                    typer.echo('Stopped publishing.')
-                    return
-                if choice == 'n':
-                    break
-                try:
-                    created = create_github_issue(repository, title, body, labels)
-                except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
-                    detail = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else str(exc)
-                    typer.echo(f'Could not create issue "{title}": {detail}', err=True)
-                    raise typer.Exit(1) from exc
-                record = {**created, 'parent_issue': parent, 'parent_linked': False}
-                published['issues'][draft_id] = record
-                save_published(run_dir, published)
-                typer.echo(f'Created issue #{created["number"]}: {created["url"]}')
-                if parent:
-                    try:
-                        link_sub_issue(repository, parent, created['id'])
-                        record['parent_linked'] = True
-                        save_published(run_dir, published)
-                        typer.echo(f'Linked #{created["number"]} as sub-issue of #{parent}.')
-                    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                        detail = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else str(exc)
-                        typer.echo(f'Warning: issue #{created["number"]} was created, but sub-issue linking failed: {detail}', err=True)
+            if choice == 'n':
                 break
+            try:
+                created = create_github_issue(repository, title, body, labels)
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+                detail = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else str(exc)
+                typer.echo(f'Could not create issue "{title}": {detail}', err=True)
+                raise typer.Exit(1) from exc
+            record = {**created, 'title': title, 'parent_issue': parent, 'parent_linked': False}
+            published['issues'][draft_id] = record
+            save_published(run_dir, published)
+            typer.echo(f'Created issue #{created["number"]}: {created["url"]}')
+            if parent:
+                try:
+                    link_sub_issue(repository, parent, created['id'])
+                    record['parent_linked'] = True
+                    save_published(run_dir, published)
+                    typer.echo(f'Linked #{created["number"]} as sub-issue of #{parent}.')
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    detail = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else str(exc)
+                    typer.echo(f'Warning: issue #{created["number"]} was created, but sub-issue linking failed: {detail}', err=True)
+            break
 
-    if has_review:
-        if published.get('review'):
-            url = published['review'].get('url') or f'PR #{checkpoint.run.pr}'
-            typer.echo(f'Skipping pending review (already published: {url})')
+
+def publish_pending_review(run_dir, repository, pr, payload, published):
+    if published.get('review'):
+        url = published['review'].get('url') or f'PR #{pr}'
+        typer.echo(f'Skipping pending review (already published: {url})')
+        return
+    comments = payload['comments']
+    typer.echo(f'\n--- Pending review on {repository} PR #{pr} ({len(comments)} inline comments) ---')
+    for comment in comments:
+        headline = comment['body'].splitlines()[0]
+        typer.echo(f"  - {comment['path']}:{comment['line']} — {headline}")
+    if prompt_publish_choice(f'Create pending review on PR #{pr}?') == 'n':
+        return
+    created = create_pending_review(repository, pr, payload)
+    published['review'] = created
+    save_published(run_dir, published)
+    suffix = f': {created["url"]}' if created.get('url') else ''
+    typer.echo(f'Created pending review on PR #{pr}{suffix}')
+
+
+def publish_pr_comment(run_dir, repository, pr, body, drafts, published):
+    if 'comment' not in published:
+        typer.echo('Skipping PR comment (the legacy pending review was already created).')
+        return
+    if published['comment']:
+        typer.echo(f'Skipping PR comment (already published: {published["comment"]["url"]})')
+        return
+    body = apply_published_issue_links(body, drafts, published['issues'])
+    while True:
+        typer.echo(f'\n--- PR conversation comment on {repository} PR #{pr} ---')
+        typer.echo(body)
+        choice = prompt_publish_choice(f'Post this comment publicly on PR #{pr} now?', allow_edit=True)
+        if choice == 'n':
             return
-        enriched = apply_published_issue_links(inline_payload, drafts, published['issues'])
-        comments = enriched.get('comments') or []
-        typer.echo(f'\n--- Pending review on {repository} PR #{checkpoint.run.pr} ({len(comments)} inline comments) ---')
-        for comment in comments:
-            headline = comment['body'].splitlines()[0]
-            typer.echo(f"  - {comment['path']}:{comment['line']} — {headline}")
-        if enriched.get('body'):
-            typer.echo('  (+ summary findings in review body)')
-        choice = prompt_publish_choice(f'Create pending review on PR #{checkpoint.run.pr}?')
-        if choice in ('n', 'q'):
-            return
-        try:
-            created = create_pending_review(repository, checkpoint.run.pr, enriched)
-        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
-            detail = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else str(exc)
-            typer.echo(f'Could not create pending review: {detail}', err=True)
-            raise typer.Exit(1) from exc
-        published['review'] = created
-        save_published(run_dir, published)
-        suffix = f': {created["url"]}' if created.get('url') else ''
-        typer.echo(f'Created pending review on PR #{checkpoint.run.pr}{suffix}')
+        if choice == 'y':
+            break
+        body = edit_draft(body)
+    created = create_pr_comment(repository, pr, body)
+    published['comment'] = created
+    save_published(run_dir, published)
+    typer.echo(f'Posted PR comment: {created["url"]}')
 
 
 def workflow_fixer_role(workflow):

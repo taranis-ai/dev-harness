@@ -263,12 +263,12 @@ def source_location(finding: Finding, github_blob_url: str) -> str:
     return f'`{finding.path}:{finding.line}`'
 
 
-def render_finding(finding: Finding, reviewers: str = '', *, github_blob_url: str = '') -> str:
+def render_finding(finding: Finding, reviewers: str = '', *, github_blob_url: str = '', heading: str = '##') -> str:
     location = source_location(finding, github_blob_url)
     if reviewers:
         location += f' · Reported by {reviewers}'
     return (
-        f'## {finding.severity.title()} — {finding.title}\n\n'
+        f'{heading} {finding.severity.title()} — {finding.title}\n\n'
         f'{location}\n\n{finding.evidence}\n\n'
         f'**Suggested fix:** {finding.recommendation}'
     )
@@ -314,8 +314,8 @@ def triage_decisions_map(triage: TriageResult | None) -> dict[int, TriageDecisio
     return {decision.finding_number: decision for decision in triage.triage.decisions}
 
 
-def follow_up_issue_marker(draft: FollowUpIssueDraft) -> str:
-    return f'_Follow-up issue: {draft.title}_'
+def follow_up_issue_marker(draft: FollowUpIssueDraft, index: int) -> str:
+    return f'**Proposed follow-up — {draft.title}** <!-- issue-{index} -->'
 
 
 def render_combined_report(
@@ -426,9 +426,9 @@ def github_review_findings(
 
     if not groups or not output:
         return active, ''
-    sections = ['## Follow-ups', 'No changes are requested in this PR for the items below.']
+    sections = ['## Follow-ups', 'The following items are tracked separately.']
     for index, lines in sorted(groups.items()):
-        marker = follow_up_issue_marker(output.follow_up_issues[index - 1])
+        marker = follow_up_issue_marker(output.follow_up_issues[index - 1], index)
         sections.append(marker + '\n\n' + '\n'.join(lines))
     return active, '\n\n'.join(sections)
 
@@ -451,14 +451,20 @@ def render_github_review(
     return None
 
 
-def inline_review_drafts(
+class GitHubDrafts(NamedTuple):
+    inline_markdown: str
+    inline_payload: dict | None
+    comment: str
+
+
+def github_review_drafts(
     reports: list[ReviewerResult], *, pr_url: str, github_blob_url: str, diff_ranges: dict[str, list[tuple[int, int]]],
     triage: TriageResult | None = None,
-) -> tuple[str, dict] | None:
+) -> GitHubDrafts:
     active, follow_ups = github_review_findings(reports, triage, github_blob_url)
     comments = []
     markdown_comments = []
-    review_body = []
+    outside_diff = []
     for finding in active:
         if any(start <= finding.line <= end for start, end in diff_ranges.get(finding.path, [])):
             file_hash = hashlib.sha256(finding.path.encode()).hexdigest()
@@ -467,23 +473,23 @@ def inline_review_drafts(
             comments.append({'path': finding.path, 'line': finding.line, 'side': 'RIGHT', 'body': body})
             markdown_comments.append(f'{source_location(finding, github_blob_url)} · {diff_link}\n\n{body}')
         else:
-            review_body.append(render_finding(finding, github_blob_url=github_blob_url))
-    if follow_ups:
-        review_body.append(follow_ups)
-    if not comments and not review_body:
-        return None
+            outside_diff.append(render_finding(finding, github_blob_url=github_blob_url, heading='###'))
     sections = []
-    if comments:
-        sections.extend([
-            '# Inline comments', 'To add a comment manually, open its PR diff, click **+** on the line, '
-            'and paste the text beneath the link into the pending review. '
-            'The file link opens the exact source line at the reviewed commit.',
-            '\n\n---\n\n'.join(markdown_comments),
-        ])
-    if review_body:
-        sections.extend(['# Review body', *review_body])
-    payload = {'commit_id': github_blob_url.rsplit('/', 1)[1], 'comments': comments, 'body': '\n\n'.join(review_body)}
-    return '\n\n'.join(sections) + '\n', payload
+    if outside_diff:
+        sections.extend(['## Requested changes', *outside_diff])
+    if follow_ups:
+        sections.append(follow_ups)
+    comment = '\n\n'.join(sections)
+    if not comments:
+        return GitHubDrafts('', None, comment)
+    markdown = (
+        '# Inline comments\n\nTo add a comment manually, open its PR diff, click **+** on the line, '
+        'and paste the text beneath the link into the pending review. '
+        'The file link opens the exact source line at the reviewed commit.\n\n'
+        + '\n\n---\n\n'.join(markdown_comments) + '\n'
+    )
+    payload = {'commit_id': github_blob_url.rsplit('/', 1)[1], 'comments': comments}
+    return GitHubDrafts(markdown, payload, comment)
 
 
 def issue_drafts(triage: TriageResult | None, *, repository: str = '', run_id: str = '') -> tuple[str, list[dict]] | None:
@@ -505,7 +511,7 @@ def issue_drafts(triage: TriageResult | None, *, repository: str = '', run_id: s
             'labels': list(draft.labels),
             'parent_issue': draft.parent_issue,
             'finding_numbers': sorted(by_issue.get(idx, [])),
-            'marker': follow_up_issue_marker(draft),
+            'marker': follow_up_issue_marker(draft, idx),
         }
         drafts.append(entry)
         meta = []
@@ -528,27 +534,20 @@ def issue_drafts(triage: TriageResult | None, *, repository: str = '', run_id: s
     return '\n\n'.join(blocks).strip() + '\n', drafts
 
 
-def apply_published_issue_links(payload: dict, drafts: list[dict], published_issues: dict[str, dict]) -> dict:
-    """Replace follow-up issue placeholders in a pending review payload with created GitHub issue links."""
-    replacements = []
+def apply_published_issue_links(body: str, drafts: list[dict], published_issues: dict[str, dict]) -> str:
+    """Resolve each group by draft ID, even when two proposed issues have the same title."""
     for draft in drafts:
-        published = published_issues.get(draft['id'])
         marker = draft.get('marker')
-        if published and marker and published.get('number') and published.get('url'):
-            replacements.append((marker, f"Tracked in follow-up issue [#{published['number']}]({published['url']})."))
-    if not replacements:
-        return payload
-
-    def substitute(text: str) -> str:
-        for old, new in replacements:
-            text = text.replace(old, new)
-        return text
-
-    return {
-        **payload,
-        'body': substitute(payload.get('body', '')),
-        'comments': [{**comment, 'body': substitute(comment['body'])} for comment in payload.get('comments', [])],
-    }
+        if not marker:
+            continue
+        published = published_issues.get(draft['id'])
+        if published:
+            title = published.get('title', draft['title']).replace('[', r'\[').replace(']', r'\]')
+            heading = f"**[#{published['number']} — {title}]({published['url']})**"
+        else:
+            heading = f"**Proposed follow-up — {draft['title']}**"
+        body = body.replace(marker, heading)
+    return body
 
 
 def fix_format(assigned: list[tuple[int, Finding]]) -> str:

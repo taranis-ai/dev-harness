@@ -55,6 +55,11 @@ def create_pending_review(repository, pr, payload):
     return {'id': created.get('id'), 'url': created.get('html_url', '')}
 
 
+def create_pr_comment(repository, pr, body):
+    created = github_post(f'repos/{repository}/issues/{pr}/comments', {'body': body})
+    return {'id': created['id'], 'url': created['html_url']}
+
+
 def fetch_pr_diff_ranges(repository, pr, head):
     """Return inclusive right-side line ranges from GitHub's patch for the reviewed head."""
     pages = github_pages(f'repos/{repository}/pulls/{pr}/files?per_page=100')
