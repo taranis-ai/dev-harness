@@ -405,25 +405,41 @@ def render_follow_up(previous: dict[str, list[Finding]], reports: list[ReviewerR
     return '\n\n'.join(sections)
 
 
-def render_github_review(
-    reports: list[ReviewerResult], *, github_blob_url: str, triage: TriageResult | None = None,
-) -> str | None:
+def github_review_findings(
+    reports: list[ReviewerResult], triage: TriageResult | None, github_blob_url: str,
+) -> tuple[list[Finding], str]:
     decisions = triage_decisions_map(triage)
-    triage_output = triage.triage if triage else None
-    findings = []
+    output = triage.triage if triage else None
+    active = []
+    groups: dict[int, list[str]] = {}
     for number, item in enumerate(consolidated_findings(reports), 1):
         decision = decisions.get(number)
         if decision and decision.disposition == 'drop':
             continue
-        rendered = render_finding(item.finding, github_blob_url=github_blob_url)
-        if decision and decision.disposition == 'follow_up_issue' and triage_output and decision.issue_index:
-            draft = triage_output.follow_up_issues[decision.issue_index - 1]
-            rendered = rendered.replace(
-                f'## {item.finding.severity.title()} — ',
-                f'## {item.finding.severity.title()} — [Follow-up] ',
-                1,
-            ) + f'\n\n{follow_up_issue_marker(draft)}'
-        findings.append(rendered)
+        finding = item.finding
+        if decision and decision.issue_index is not None and output:
+            groups.setdefault(decision.issue_index, []).append(
+                f'- {finding.title} ({source_location(finding, github_blob_url)})'
+            )
+        else:
+            active.append(finding)
+
+    if not groups or not output:
+        return active, ''
+    sections = ['## Follow-ups', 'No changes are requested in this PR for the items below.']
+    for index, lines in sorted(groups.items()):
+        marker = follow_up_issue_marker(output.follow_up_issues[index - 1])
+        sections.append(marker + '\n\n' + '\n'.join(lines))
+    return active, '\n\n'.join(sections)
+
+
+def render_github_review(
+    reports: list[ReviewerResult], *, github_blob_url: str, triage: TriageResult | None = None,
+) -> str | None:
+    active, follow_ups = github_review_findings(reports, triage, github_blob_url)
+    findings = [render_finding(finding, github_blob_url=github_blob_url) for finding in active]
+    if follow_ups:
+        findings.append(follow_ups)
     if findings:
         return '\n\n'.join(findings) + '\n'
     if any(isinstance(result.review, FollowUpOutput) and any(
@@ -439,45 +455,31 @@ def inline_review_drafts(
     reports: list[ReviewerResult], *, pr_url: str, github_blob_url: str, diff_ranges: dict[str, list[tuple[int, int]]],
     triage: TriageResult | None = None,
 ) -> tuple[str, dict] | None:
-    decisions = triage_decisions_map(triage)
-    triage_output = triage.triage if triage else None
+    active, follow_ups = github_review_findings(reports, triage, github_blob_url)
     comments = []
     markdown_comments = []
     review_body = []
-    for number, item in enumerate(consolidated_findings(reports), 1):
-        decision = decisions.get(number)
-        if decision and decision.disposition == 'drop':
-            continue
-        finding = item.finding
-        follow_up_draft = None
-        if decision and decision.disposition == 'follow_up_issue' and triage_output and decision.issue_index:
-            follow_up_draft = triage_output.follow_up_issues[decision.issue_index - 1]
+    for finding in active:
         if any(start <= finding.line <= end for start, end in diff_ranges.get(finding.path, [])):
             file_hash = hashlib.sha256(finding.path.encode()).hexdigest()
             diff_link = f'[Open PR diff]({pr_url}/files#diff-{file_hash}R{finding.line})'
-            title = f'[Follow-up] {finding.title}' if follow_up_draft else finding.title
-            body = f'**{title}**\n\n{finding.evidence}\n\n{finding.recommendation}'
-            if follow_up_draft:
-                body += f'\n\n{follow_up_issue_marker(follow_up_draft)}'
+            body = f'**{finding.title}**\n\n{finding.evidence}\n\n{finding.recommendation}'
             comments.append({'path': finding.path, 'line': finding.line, 'side': 'RIGHT', 'body': body})
             markdown_comments.append(f'{source_location(finding, github_blob_url)} · {diff_link}\n\n{body}')
         else:
-            rendered = render_finding(finding, github_blob_url=github_blob_url)
-            if follow_up_draft:
-                rendered = rendered.replace(
-                    f'## {finding.severity.title()} — ',
-                    f'## {finding.severity.title()} — [Follow-up] ',
-                    1,
-                ) + f'\n\n{follow_up_issue_marker(follow_up_draft)}'
-            review_body.append(rendered)
-    if not comments:
+            review_body.append(render_finding(finding, github_blob_url=github_blob_url))
+    if follow_ups:
+        review_body.append(follow_ups)
+    if not comments and not review_body:
         return None
-    sections = [
-        '# Inline comments', 'To add a comment manually, open its PR diff, click **+** on the line, '
-        'and paste the text beneath the link into the pending review. '
-        'The file link opens the exact source line at the reviewed commit.',
-        '\n\n---\n\n'.join(markdown_comments),
-    ]
+    sections = []
+    if comments:
+        sections.extend([
+            '# Inline comments', 'To add a comment manually, open its PR diff, click **+** on the line, '
+            'and paste the text beneath the link into the pending review. '
+            'The file link opens the exact source line at the reviewed commit.',
+            '\n\n---\n\n'.join(markdown_comments),
+        ])
     if review_body:
         sections.extend(['# Review body', *review_body])
     payload = {'commit_id': github_blob_url.rsplit('/', 1)[1], 'comments': comments, 'body': '\n\n'.join(review_body)}

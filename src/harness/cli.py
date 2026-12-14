@@ -647,12 +647,12 @@ def write_inline_review(run_dir, reports, pr_url, github_blob_url, diff_ranges, 
     ])
     write_markdown(
         inline_path,
-        '# Create a pending GitHub review\n\nPaste this command in your terminal to create the line comments together. '
+        '# Create a pending GitHub review\n\nPaste this command in your terminal to create the pending review. '
         'Inspect and submit them from **Files changed** when ready.\n\n'
         f'```sh\n{draft_command}\n```\n\n{markdown}',
         int(number),
     )
-    typer.echo(f'GitHub inline comments: {inline_path}')
+    typer.echo(f'GitHub pending review: {inline_path}')
     return draft_command
 
 

@@ -540,9 +540,11 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
     assert '~~Style nitpick~~' in report
 
     inline_payload = json.loads((run_dir / 'github-inline.json').read_text())
-    assert len(inline_payload['comments']) == 2
+    assert len(inline_payload['comments']) == 1
     assert any(c['body'].startswith('**Wrong value for a**') for c in inline_payload['comments'])
-    assert any(c['body'].startswith('**[Follow-up] Refactor b helper**') for c in inline_payload['comments'])
+    assert '## Follow-ups' in inline_payload['body']
+    assert 'Refactor b helper' in inline_payload['body']
+    assert 'Style nitpick' not in inline_payload['body']
     assert not any('Style nitpick' in c['body'] for c in inline_payload['comments'])
 
     drafts = json.loads((run_dir / 'github-issues.json').read_text())
@@ -568,8 +570,7 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
     assert posted[0] == ('issue', 'example/project', 'Extract b helper', ['tech-debt'])
     assert posted[1] == ('sub_issue', 'example/project', 412, 999)
     assert posted[2][0] == 'review'
-    review_comments = posted[2][3]['comments']
-    assert any('Tracked in follow-up issue [#500](https://github.com/example/project/issues/500).' in c['body'] for c in review_comments)
+    assert 'Tracked in follow-up issue [#500](https://github.com/example/project/issues/500).' in posted[2][3]['body']
 
     # Re-running publish is idempotent and skips already published items.
     posted.clear()

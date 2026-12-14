@@ -176,7 +176,7 @@ or categories stay separate, as do ambiguous matches where a reviewer reports
 multiple findings with the same key. If a reviewer sends an unstructured
 response, the combined report includes its text under that reviewer's result.
 
-For a PR with findings on lines in the diff, the harness writes
+For a PR with findings to publish, the harness writes
 `github-inline.md` for reading and `github-inline.json` for creating a pending
 GitHub review. When `scope-triage` proposes follow-up issues, the harness also
 writes `github-issues.md` and `github-issues.json`.
@@ -191,9 +191,11 @@ harness publish <run-id>
 
 Use `--issues-only` or `--review-only` to publish only one part. Published items
 are recorded in `published.json` so re-running `harness publish` skips anything
-already posted. When follow-up issues are created before the pending PR review,
-`[Follow-up]` inline comments automatically link to the newly created issue
-numbers.
+already posted. Only findings that need changes in this PR can start inline threads.
+The review body groups deferred findings by follow-up issue in one section,
+with links to the affected source lines. If you create the issues first,
+the section links to them automatically. A review with only follow-ups
+has no inline threads.
 
 You can also still copy the `gh api` command from `github-inline.md` to upload
 the pending review manually.
