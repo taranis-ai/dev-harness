@@ -1,9 +1,27 @@
 import json
 import subprocess
 
+import pytest
+
 from harness.github import (
-    create_github_issue, create_pending_review, create_pr_comment, fetch_pr_diff_ranges, fetch_pr_discussion, link_sub_issue,
+    create_github_issue, create_pending_review, create_pr_comment, fetch_issue_titles,
+    fetch_pr_diff_ranges, fetch_pr_discussion, link_sub_issue,
 )
+
+
+def test_issue_lookup_includes_all_open_pages_and_recently_closed(monkeypatch):
+    pages = []
+    for number in (10, 4):
+        issues = {
+            'open': {'nodes': [{'number': number, 'title': f'Issue {number}'}]},
+            'recently_closed': {'nodes': [{'number': 5, 'title': 'Closed'}]},
+        }
+        pages.append({'data': {'repository': issues}})
+    monkeypatch.setattr('harness.github.github_pages', lambda *args: pages)
+    assert fetch_issue_titles('o/r') == {'open': {10: 'Issue 10', 4: 'Issue 4'}, 'recently_closed': {5: 'Closed'}}
+    pages[1]['errors'] = [{'message': 'Partial response'}]
+    with pytest.raises(ValueError, match='incomplete'):
+        fetch_issue_titles('o/r')
 
 
 def test_fetch_pr_discussion_preserves_paginated_replies_and_thread_status(monkeypatch):

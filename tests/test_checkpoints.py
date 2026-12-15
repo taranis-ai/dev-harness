@@ -7,12 +7,21 @@ from typer.testing import CliRunner
 from harness import cli
 from harness.checkpoints import ReviewRun, outstanding_findings
 from harness.reports import (
-    Finding, ReviewerResult, ReviewOutput, Severity, TriageResult, parse_review, parse_triage,
-    render_combined_report, render_github_review,
+    Finding,
+    ReviewerResult,
+    ReviewOutput,
+    Severity,
+    TriageResult,
+    filter_issue_drafts,
+    parse_review,
+    parse_triage,
+    render_combined_report,
+    render_follow_up,
+    render_github_review,
 )
 
 
-def test_resume_and_follow_up_across_local_edits(monkeypatch, tmp_path):
+def test_resume_and_follow_up_across_local_edits(monkeypatch, tmp_path, harness_root):
     repo = tmp_path / 'repo'
     cli.git(tmp_path, 'init', '-b', 'main', str(repo))
     tracked = repo / 'library.py'
@@ -21,14 +30,9 @@ def test_resume_and_follow_up_across_local_edits(monkeypatch, tmp_path):
     cli.git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'Base')
     tracked.write_text('change\n')
     state = tmp_path / 'state'
-    root = tmp_path / 'harness'
-    (root / 'agents').mkdir(parents=True)
-    (root / 'workflows').mkdir()
-    (root / 'workflows/review.yaml').write_text('agents: [reviewer, security]\noptional_agents: [tester]')
-    for role in ['reviewer', 'security', 'tester']:
-        (root / 'agents' / f'{role}.md').write_text(role)
+    (harness_root / 'workflows/review.yaml').write_text('agents: [reviewer, security]\noptional_agents: [tester]')
     monkeypatch.setattr(cli, 'STATE', state)
-    monkeypatch.setattr(cli, 'ROOT', root)
+    monkeypatch.setattr(cli, 'ROOT', harness_root)
     monkeypatch.setattr(cli, 'CONFIG', tmp_path / 'config')
 
     finding = {
@@ -58,6 +62,14 @@ def test_resume_and_follow_up_across_local_edits(monkeypatch, tmp_path):
     cached = (parent / 'checkpoints/reviewer.json').read_bytes()
 
     calls.clear()
+    skill = harness_root / 'skills/reviewer/SKILL.md'
+    original = skill.read_text()
+    skill.write_text(original + 'Check imports.\n')
+    stale = runner.invoke(cli.app, ['resume', parent.name])
+    assert stale.exit_code == 1 and 'Review inputs changed' in stale.output
+    assert not calls
+    skill.write_text(original)
+
     replies['tester'] = {'summary': 'Reviewed coverage.', 'findings': [finding]}
     resumed = runner.invoke(cli.app, ['resume', parent.name])
     assert resumed.exit_code == 0, resumed.output
@@ -83,6 +95,7 @@ def test_resume_and_follow_up_across_local_edits(monkeypatch, tmp_path):
     assert {role for role, _ in calls} == {'reviewer', 'tester'}
     child, = set(state.iterdir()) - {parent}
     assert '**Unverified** — Incorrect result' in (child / 'review.md').read_text()
+    assert '# ACCEPT' not in (child / 'review.md').read_text()
     assert (parent / 'review.md').read_bytes() == original_report
     calls.clear()
     replies['tester'] = {
@@ -94,6 +107,7 @@ def test_resume_and_follow_up_across_local_edits(monkeypatch, tmp_path):
     assert len(calls) == 1 and calls[0][0] == 'tester' and finding['title'] in calls[0][1]
     report = (child / 'review.md').read_text()
     assert parent.name in report and '**Addressed** — Incorrect result' in report
+    assert '# ACCEPT' in report
     assert 'library.py:1 again returns the baseline value.' in report
     assert (parent / 'review.md').read_bytes() == original_report
 
@@ -131,8 +145,9 @@ def test_follow_up_distinguishes_new_still_open_and_unverified_findings():
     review = parse_review(json.dumps(response), 2)
     assert review is not None
     result = ReviewerResult(role='reviewer', provider_label='codex', ok=True, report='', review=review)
-    report = render_combined_report([result], follow_up=True)
+    report = render_follow_up(run.previous, [result]) + render_combined_report([result], follow_up=True)
     new_section, remaining = report.split('# Still-open findings')
+    assert f'**Unverified** — {unknown.title}' in new_section
     assert new.title in new_section and old.title not in new_section
     assert old.title in remaining and '`a.py:7`' in remaining
     assert outstanding_findings(run, {'reviewer': result}) == {'reviewer': [moved, new, unknown]}
@@ -142,7 +157,19 @@ def test_follow_up_distinguishes_new_still_open_and_unverified_findings():
     response['assessments'] = [dict(response['assessments'][1], number=1)]
     uncertain = parse_review(json.dumps(response), 1)
     assert uncertain is not None
-    assert render_github_review([result.model_copy(update={'review': uncertain})], github_blob_url='') is None
+    result.review = uncertain
+    assert render_github_review([result], github_blob_url='') is None
+    assert '# ACCEPT' not in render_combined_report([result], follow_up=True)
+
+    response['assessments'] = [
+        {'number': 1, 'status': 'addressed', 'evidence': 'The count starts at zero.'},
+        {'number': 2, 'status': 'accepted', 'evidence': 'Only unsupported deployments use that path.'},
+    ]
+    result.review = parse_review(json.dumps(response), 2)
+    assert outstanding_findings(run, {'reviewer': result}) == {}
+    assert f'**Accepted** — {unknown.title}' in render_follow_up(run.previous, [result])
+    assert '# ACCEPT' in render_combined_report([result], follow_up=True)
+    assert 'ACCEPT' in render_github_review([result], github_blob_url='')
 
 
 def test_triage_validation_and_outstanding_findings_filtering():
@@ -180,6 +207,44 @@ def test_triage_validation_and_outstanding_findings_filtering():
     triage_result = TriageResult(role='scope-triage', provider_label='codex', ok=True, report='', triage=triage)
     run = ReviewRun(repo='.', base='main', pr=None, provider='')
     assert outstanding_findings(run, {'reviewer': result}, triage_result) == {'reviewer': [f1]}
+    report = render_combined_report([result], triage=triage_result)
+    assert f1.title in report and f3.title not in report and '# ACCEPT' not in report
+
+    triage.decisions[0].disposition = 'drop'
+    assert '# ACCEPT' in render_combined_report([result], triage=triage_result)
+    triage_result.ok = False
+    assert '# ACCEPT' not in render_combined_report([result], triage=triage_result)
+
+
+def test_only_checked_and_untracked_follow_ups_become_drafts():
+    triage = parse_triage(
+        json.dumps(
+            {
+                'scope_summary': 'In scope.',
+                'decisions': [
+                    {
+                        'finding_number': n,
+                        'disposition': 'follow_up_issue',
+                        'reason': 'Separate failure.',
+                        'issue_index': n,
+                    }
+                    for n in (1, 2)
+                ],
+                'follow_up_issues': [
+                    {'title': title, 'body': 'Details.'} for title in ('Lost edits', 'Failed import', 'Unrelated')
+                ],
+            }
+        ),
+        2,
+    )
+    filter_issue_drafts(triage, {'open': {42: 'LOST edits'}, 'recently_closed': {}})
+    assert [draft.title for draft in triage.follow_up_issues] == ['Failed import']
+    first, second = triage.decisions
+    assert first.disposition == 'drop' and '#42' in first.reason
+    assert second.issue_index == 1
+
+    filter_issue_drafts(triage, None)
+    assert not triage.follow_up_issues and second.disposition == 'drop'
 
 
 def test_follow_ups_share_one_pr_comment_without_a_pending_review(tmp_path):

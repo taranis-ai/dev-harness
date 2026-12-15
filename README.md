@@ -1,15 +1,56 @@
 # Dev Harness
 
-A CLI-first, IDE-independent harness for running parallel reviews through the
-coding-agent tools developers already use. Editor integrations may call the
-CLI, but are not part of the core architecture.
+Use a [standalone skill](#use-a-skill-on-its-own) for one focused task or
+[run the harness](#run-the-harness) for parallel reviews, triage, saved
+reports and isolated fixes. Both use the same seven skills.
 
-The local prototype uses LangGraph to run provider-independent Markdown agents
-through Codex, Claude Code, or Google's Antigravity CLI. It uses each tool's
-existing authentication and writes reports outside the repository under review.
-It does not require an API key, server or database.
+## Use a skill on its own
 
-## Start
+Each folder in [`skills/`](skills/) contains a complete `SKILL.md`. Pick the
+role you need. A single folder works without Python, the harness or any other
+skill.
+
+| Skill | Example request |
+| --- | --- |
+| [reviewer](skills/reviewer/SKILL.md) | `$reviewer Review my local changes for regressions in report exports.` |
+| [security](skills/security/SKILL.md) | `$security Review how this PR handles content from external feeds.` |
+| [tester](skills/tester/SKILL.md) | `$tester Would our tests catch missing rows in a CSV export?` |
+| [api-compatibility](skills/api-compatibility/SKILL.md) | `$api-compatibility Check this response change against the worker and frontend.` |
+| [database-concurrency](skills/database-concurrency/SKILL.md) | `$database-concurrency Check whether simultaneous edits can lose analyst notes.` |
+| [scope-triage](skills/scope-triage/SKILL.md) | `$scope-triage Triage the feedback on this PR and check existing issues before drafting follow-ups.` |
+| [fixer](skills/fixer/SKILL.md) | `$fixer Fix only the lost-update finding below and run the relevant checks.` |
+
+For Codex, run this from the dev-harness checkout to install just the
+reviewer. Substitute any other role from the table to install that skill.
+
+```sh
+role=reviewer
+skill_dir="${CODEX_HOME:-$HOME/.codex}/skills"
+mkdir -p "$skill_dir"
+if [ ! -e "$skill_dir/$role" ]; then
+    cp -R "skills/$role" "$skill_dir/"
+fi
+```
+
+Start a new session in the project you want to review and use the matching
+example request. The copy command leaves existing files untouched.
+
+You can also ask an agent with access to this checkout to read a skill directly.
+
+> Read `/path/to/dev-harness/skills/reviewer/SKILL.md` and apply it to my staged changes.
+
+Give the agent the change or PR to inspect. For triage, include the feedback
+and access to the relevant issues. For fixes, specify the findings you want
+addressed. The standalone fixer edits the checkout you give it. Use
+[`harness fix`](#fix-findings-in-an-isolated-worktree) for an isolated
+worktree and a patch. Reviews and triage are read-only.
+
+## Run the harness
+
+The CLI uses LangGraph to run the skills through Codex, Claude Code, or
+Google's Antigravity CLI. It uses the provider's existing authentication
+and writes reports outside the repository under review. No separate API key,
+server or database is required.
 
 Install `uv` and sign in to at least one supported provider CLI:
 - **Codex** (`provider: codex`): `codex login`
@@ -38,13 +79,32 @@ loads configuration from it.
 
 ## Choose review agents
 
+**The best code is no code.** All seven skills follow
+[The Grug Brained Developer](https://grugbrain.dev/) in treating complexity
+as a cost. Ask what breaks if we ship today. If the workflow works, **ACCEPT**
+and stop. An empty patch and zero new tickets are good outcomes.
+
+Assume analysts act in good faith. Report only a realistic critical failure
+or material harm to an analyst. For a real bug, try removing the cause or
+reusing an existing path before adding logic. If a CSV export silently drops
+records after the first 100, removing the limit may be the whole fix.
+
 By default, `harness review` runs `reviewer` and `security` in parallel, then
-runs `scope-triage` to check PR scope against the stated requirements, group
-out-of-scope findings into follow-up issue drafts, and filter duplicates. Pass
+runs `scope-triage` to check scope, drop noise and duplicates, and separate
+blockers from consequential work that can ship independently. Pass
 `--no-triage` to skip the stage-2 triage step. For Taranis AI,
 changes to database or worker write paths also select `database-concurrency`.
 Changes to APIs, shared schemas, or their consumers select `api-compatibility`.
-Use `tester` when you want a dedicated review of coverage and edge cases.
+Use `tester` to check whether existing tests protect the changed workflow.
+
+When there are findings and `origin` points to GitHub, triage uses `gh` to
+read the numbers and titles of open issues and the 50 most recently updated
+closed issues. This also applies to local reviews. Only the triage provider
+receives this list. It compares symptoms and root causes across different
+wording, the PR discussion, linked issues and other proposed drafts. Already
+tracked follow-ups get an issue reference in `scope-triage.md`. A blocker in
+the current change still warrants a fix. Without a GitHub origin or a
+successful lookup, review continues without new issue drafts.
 
 Use `--agent ROLE` to choose the lineup for a local or PR review. The harness
 always includes `reviewer`. Once you name a role, the other defaults and path
@@ -106,8 +166,8 @@ defaults and path rules for the current diff. You can choose a fresh lineup
 with `harness review --follow-up <run-id> --agent ROLE`. Either way, any role
 with an outstanding finding also runs, even if its changed file was reverted.
 If that role has been removed from the workflow, `reviewer` takes over its
-findings. Open `review.md` to see which findings are addressed, still open,
-or unverified, followed by new findings.
+findings. Open `review.md` to see which findings are addressed, accepted as
+reasonable tradeoffs, still open, or unverified, along with new findings.
 A further follow-up carries open and unverified findings forward. The earlier
 run keeps its reports. Both commands run without questions.
 
@@ -168,6 +228,11 @@ without a desktop session still writes its report and prints the path.
 
 ## Review reports
 
+The combined `review.md` shows **ACCEPT** when all selected checks returned
+structured results and no blockers, unresolved scope concerns or unverified
+assessments remain. Separate follow-ups can coexist with acceptance. Dropped
+items stay in the individual reports. Acceptance never submits a GitHub review.
+
 Each reviewer writes a Markdown report. In `review.md`, findings from different
 reviewers with the same repository-relative file, line, and issue category are
 shown once. The combined entry uses the highest-severity version and links to
@@ -192,15 +257,20 @@ choose. Press Enter or `q` to cancel. The single-action flags also filter the li
 The harness prompts for each available action in order.
 
 1. **Follow-up issues** (`--issues-only`). Inspect or edit each proposal from
-   `github-issues.md` and `github-issues.json`. When a proposal identifies a
-   parent issue, the harness links the new issue as a sub-issue.
+   `github-issues.md` and `github-issues.json`. Before creating an issue, the
+   harness checks open titles again. You can reuse a matching issue in the PR
+   comment without modifying it. An exact match ignores case and whitespace
+   and prevents duplicate creation. Similar titles prompt you to check whether
+   the work is distinct. A failed lookup stops creation. When a new issue
+   identifies a parent, the harness links it as a sub-issue.
 2. **Pending review** (`--review-only`). Findings that require changes on lines
    in the diff go into `github-inline.md` and `github-inline.json`. Inspect and
    submit the inline threads from **Files changed** on GitHub. You can also
    upload the pending review manually with the `gh api` command in the draft.
 3. **PR conversation comment** (`--comment-only`). The harness previews the full
-   text from `github-comment.md` with links to created issues. **Requested changes**
-   covers findings outside the diff. **Follow-ups** groups deferred findings
+   text from `github-comment.md` with links to created or reused issues.
+   **Additional findings outside the diff** covers changes away from the reviewed
+   lines. **Follow-ups** groups deferred findings
    by issue, keeping skipped proposals under their titles. Confirming posts
    the comment immediately, even while the inline review is pending.
 
@@ -211,11 +281,10 @@ of the flags above. The harness records successful actions in
 `published.json` and skips them on retries. For older runs that already
 uploaded a review with its summary, the harness skips the separate comment.
 
-`github-review.md` contains all deduplicated findings as a single pasteable
+`github-review.md` contains retained findings as a single pasteable
 review and links to the source lines at the reviewed commit.
 Keep `review.md` for local references, reviewer summaries, and diagnostics.
-The harness writes a draft when there are structured findings or when every
-reviewer confirms an empty findings list.
+A clean PR review produces a standalone **ACCEPT** draft.
 
 ## Repository profiles
 
@@ -233,20 +302,41 @@ context: >-
 
 ## Adding more roles
 
-Adding a new review role requires no Python code changes:
+Each role in [`workflows/review.yaml`](workflows/review.yaml) loads the
+Markdown body of `skills/<role-name>/SKILL.md` from this checkout. The YAML
+header helps standalone clients discover the skill. The harness sends the
+body directly to the provider and adds the task context and JSON schema.
+It needs no separate skill installation or second prompt file.
 
-1. **Create a prompt file** under `agents/<role-name>.md` (use `kebab-case`,
-   for example `agents/performance.md`). Describe the role's focus and what it
-   should check; the harness appends the project context, diff, PR discussion,
-   and structured JSON output schema automatically.
-2. **Register the role** in `workflows/review.yaml`:
+1. **Create a standalone skill** such as `skills/performance/SKILL.md`.
+   Match the folder and `name` to the role. Include the input, decision
+   criteria and expected result. Honor a caller's output format when supplied.
+
+   ```markdown
+   ---
+   name: performance
+   description: Review a change for slowdowns in high-traffic workflows.
+   ---
+
+   Inspect the diff and its callers read-only. Report a slowdown only when
+   measurements show material impact on a real workflow. Look for work to
+   remove before proposing a cache. Use the requested format or say ACCEPT
+   when no action is needed.
+   ```
+
+2. **Register the role** in `workflows/review.yaml`
    - under `agents:` to run it on every review by default, or
    - under `optional_agents:` to select it on demand with `--agent <role-name>`
      or automatically via path rules.
-3. **(Optional) Auto-activate by changed paths:** Add Git pathspecs for the role
+3. **To activate a role by changed paths**, add Git pathspecs for the role
    under `review_paths:` in a repository profile (`projects/<name>/config.yaml`).
-4. **(Optional) Assign a provider or model:** Configure `agents:<role-name>:` in
+4. **To assign a provider or model**, configure `agents:<role-name>:` in
    `~/.config/dev-harness/config.yaml`.
+
+For a custom role using the old `agents/<role-name>.md` layout, move its
+instructions into the new skill file and add the YAML header. Keep the same
+workflow name and provider settings. After changing a skill's instructions,
+start a fresh review or use `harness review --follow-up <run-id>`.
 
 The workflow supports three role types:
 
@@ -289,7 +379,7 @@ sub-branch targeting a colleague's PR branch).
 2. Confirm `harness info` recognizes the Taranis AI checkout and its base branch.
 3. Run one review on a small real feature branch and inspect the individual and
    combined reports.
-4. Adjust the shared agent prompts and project context from that evidence.
+4. Adjust the relevant `SKILL.md` and project context from that evidence.
 
 Editor integrations are future work.
 

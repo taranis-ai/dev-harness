@@ -21,6 +21,20 @@ query($owner: String!, $name: String!, $pr: Int!, $endCursor: String) {
 }
 '''
 
+ISSUE_TITLES_QUERY = '''
+query($owner: String!, $name: String!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    open: issues(states: [OPEN], first: 100, after: $endCursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes { number title }
+      pageInfo { hasNextPage endCursor }
+    }
+    recently_closed: issues(states: [CLOSED], first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes { number title }
+    }
+  }
+}
+'''
+
 
 def github_pages(endpoint, *args):
     result = subprocess.run(
@@ -28,6 +42,19 @@ def github_pages(endpoint, *args):
         text=True, capture_output=True, stdin=subprocess.DEVNULL, check=True, timeout=60,
     )
     return json.loads(result.stdout)
+
+
+def fetch_issue_titles(repository: str) -> dict[str, dict[int, str]]:
+    """Fetch issue numbers and titles without sending unrelated issue bodies to reviewers."""
+    owner, name = repository.split('/')
+    pages = github_pages('graphql', '-f', f'owner={owner}', '-f', f'name={name}', '-f', f'query={ISSUE_TITLES_QUERY}')
+    if not pages or any(page.get('errors') for page in pages):
+        raise ValueError('GitHub returned an incomplete issue list.')
+    repos = [page['data']['repository'] for page in pages]
+    return {
+        'open': {issue['number']: issue['title'] for repo in repos for issue in repo['open']['nodes']},
+        'recently_closed': {issue['number']: issue['title'] for issue in repos[0]['recently_closed']['nodes']},
+    }
 
 
 def github_post(endpoint, payload):

@@ -11,19 +11,21 @@ from typer.testing import CliRunner
 from harness import cli
 
 
+def skill_role(prompt):
+    for path in (cli.ROOT / 'skills').glob('*/SKILL.md'):
+        body = path.read_text().split('\n---\n', 1)[1].strip()
+        if body and prompt.startswith(body):
+            return path.parent.name
+    pytest.fail('Provider prompt did not start with the body of a standalone skill.')
+
+
 @pytest.mark.parametrize(('security_provider', 'security_model', 'provider_override'), [
     ('claude', 'sonnet', ''), ('claude', 'sonnet', 'codex'), ('agy', 'gemini-example', ''),
 ])
 def test_review_selects_models_and_sends_prompt_through_stdin(
-    monkeypatch, tmp_path, security_provider, security_model, provider_override,
+    monkeypatch, tmp_path, harness_root, security_provider, security_model, provider_override,
 ):
-    root = tmp_path / 'harness'
-    (root / 'agents').mkdir(parents=True)
-    (root / 'workflows').mkdir()
-    roles = ('reviewer', 'security', 'tester')
-    for role in roles:
-        (root / 'agents' / f'{role}.md').write_text(role)
-    (root / 'workflows' / 'review.yaml').write_text('agents: [reviewer, security, tester]\n')
+    (harness_root / 'workflows/review.yaml').write_text('agents: [reviewer, security, tester]\n')
     config = tmp_path / 'config'
     config.mkdir()
     (config / 'config.yaml').write_text(f'''
@@ -76,6 +78,7 @@ agents:
     }
 
     def fake_run(args, *, input, **kwargs):
+        assert 'Discovery only.' not in input
         assert all('private diff' not in arg for arg in args)
         assert 'private diff' in input
         if args[0] == 'agy':
@@ -88,7 +91,7 @@ agents:
         assert 'Return only a JSON object following this schema.' in input
         return subprocess.CompletedProcess(args, 0, stdout=responses[role], stderr='')
 
-    monkeypatch.setattr(cli, 'ROOT', root)
+    monkeypatch.setattr(cli, 'ROOT', harness_root)
     monkeypatch.setattr(cli, 'CONFIG', config)
     state = tmp_path / 'state'
     monkeypatch.setattr(cli, 'STATE', state)
@@ -268,7 +271,7 @@ sys.exit({provider_exit})
         assert (comment['path'], comment['side'], comment['line']) == (filename, 'RIGHT', 1)
         assert 'Keep the header and add the new text below it.' in comment['body']
         assert 'body' not in payload
-        assert '## Requested changes\n\n### Low — Update the reader' in body
+        assert '## Additional findings outside the diff (1)\n\n### Low — Update the reader' in body
         assert '## Follow-ups' not in body
         assert f'/blob/{pr_head}/caller.py#L12' in body
         assert 'Support both formats.' in body
@@ -377,14 +380,14 @@ def test_taranis_review_selects_specialists_and_isolates_daybreak(monkeypatch, t
     (config / 'config.yaml').write_text('agents:\n  security: {provider: codex, model: gpt-5.6-sol, daybreak: true}\n')
     monkeypatch.setattr(cli, 'CONFIG', config)
     monkeypatch.setattr(cli, 'STATE', tmp_path / 'state')
-    roles_by_prompt = {p.read_text().splitlines()[0]: p.stem for p in (cli.ROOT/'agents').glob('*.md')}
     real_run = subprocess.run
     commands = {}
 
     def record_provider(args, **kwargs):
+        assert args[0] != 'gh', 'A clean review needs no issue lookup'
         if args[0] not in ('codex', 'claude'):
             return real_run(args, **kwargs)
-        role = roles_by_prompt[kwargs['input'].splitlines()[0]]
+        role = skill_role(kwargs['input'])
         commands[role] = args
         if role == 'scope-triage':
             return subprocess.CompletedProcess(args, 0, stdout='{"scope_summary":"In scope.","decisions":[]}', stderr='')
@@ -475,10 +478,13 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
         'url': 'https://github.com/example/project/pull/77',
         'head': pr_head,
         'linked_issues': [{'number': 412, 'title': 'Parent issue', 'body': 'Update a only.', 'url': 'https://github.com/example/project/issues/412'}],
-        'comments': [], 'reviews': [], 'inline_comments': [],
+        'comments': [{'body': 'The c change was intentional.'}], 'reviews': [], 'inline_comments': [],
     }
     monkeypatch.setattr(cli, 'fetch_pr_discussion', lambda r, pr: discussion)
     monkeypatch.setattr(cli, 'fetch_pr_diff_ranges', lambda r, pr, h: {'app.py': [(1, 3)]})
+    monkeypatch.setattr(cli, 'fetch_pr_head', lambda r, pr: pr_head)
+    issue_titles = {'open': {22: 'Handle offline edits'}, 'recently_closed': {21: 'Retire the old workflow'}}
+    monkeypatch.setattr(cli, 'fetch_issue_titles', lambda r: issue_titles)
 
     reviewer_reply = json.dumps({
         'summary': 'Found four issues.',
@@ -509,7 +515,6 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
         ],
     })
 
-    roles_by_prompt = {p.read_text().splitlines()[0]: p.stem for p in (cli.ROOT/'agents').glob('*.md')}
     fail_triage = {'fail': True}
     calls = []
     real_run = subprocess.run
@@ -517,13 +522,16 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
     def fake_run(args, **kwargs):
         if args[0] != 'codex':
             return real_run(args, **kwargs)
-        role = roles_by_prompt[kwargs['input'].splitlines()[0]]
+        role = skill_role(kwargs['input'])
         calls.append(role)
         if role == 'scope-triage':
             assert 'Parent issue' in kwargs['input']
+            assert 'The c change was intentional.' in kwargs['input']
+            assert 'Handle offline edits' in kwargs['input'] and 'Retire the old workflow' in kwargs['input']
             if fail_triage['fail']:
                 return subprocess.CompletedProcess(args, 1, stdout='', stderr='triage timeout')
             return subprocess.CompletedProcess(args, 0, stdout=triage_reply, stderr='')
+        assert 'Handle offline edits' not in kwargs['input']
         return subprocess.CompletedProcess(args, 0, stdout=reviewer_reply, stderr='')
 
     monkeypatch.setattr(subprocess, 'run', fake_run)
@@ -547,15 +555,15 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
         assert path.read_text().startswith('# PR #77\n\n'), path.name
     assert '# Scope & Triage' in report
     assert '# Follow-up issues' in report
-    assert '# Dropped findings' in report
-    assert '~~Style nitpick~~' in report
+    assert 'Style nitpick' not in report and '# ACCEPT' not in report
+    assert 'Pure nitpick.' in (run_dir / 'scope-triage.md').read_text()
 
     inline_payload = json.loads((run_dir / 'github-inline.json').read_text())
     assert len(inline_payload['comments']) == 1
     assert any(c['body'].startswith('**Wrong value for a**') for c in inline_payload['comments'])
     assert 'body' not in inline_payload
     comment = (run_dir / 'github-comment.md').read_text()
-    assert comment.index('## Requested changes') < comment.index('## Follow-ups')
+    assert comment.index('## Additional findings outside the diff (1)') < comment.index('## Follow-ups (1)')
     assert comment.count('Update the reader') == comment.count('Refactor b helper') == 1
     assert 'Wrong value for a' not in comment and 'Style nitpick' not in comment
 
@@ -614,6 +622,7 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
 
 def test_publish_last_keeps_the_numbered_choices_stable_across_parallel_runs(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, 'STATE', tmp_path)
+    monkeypatch.setattr(cli, 'fetch_pr_head', lambda r, pr: 'abc')
     runner = CliRunner()
     args = ['publish', 'last', '--comment-only']
     empty = runner.invoke(cli.app, args)
@@ -626,6 +635,7 @@ def test_publish_last_keeps_the_numbered_choices_stable_across_parallel_runs(mon
         with cli.locked_run(directory, cli.Checkpoint(run=run, fingerprint='saved')):
             report = directory / 'review.md'
             report.write_text('Reviewed.')
+            (directory / 'pr-discussion.json').write_text('{"head":"abc"}')
             os.utime(report, (pr, pr))
             (directory / 'github-comment.md').write_text(f'Comment for PR {pr}')
         return directory
@@ -660,6 +670,7 @@ def test_publish_last_keeps_the_numbered_choices_stable_across_parallel_runs(mon
 
 def test_publish_saved_drafts_independently(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, 'STATE', tmp_path)
+    monkeypatch.setattr(cli, 'fetch_pr_head', lambda r, pr: 'abc')
     run_dir = tmp_path / 'saved'
     run_dir.mkdir()
     run = cli.ReviewRun(repo=tmp_path, base='main', pr=77, provider='', pr_url='https://github.com/example/project/pull/77')
@@ -703,9 +714,29 @@ def test_publish_saved_drafts_independently(monkeypatch, tmp_path):
     monkeypatch.setenv('VISUAL', shlex.join([sys.executable, str(editor)]))
     result = runner.invoke(cli.app, args, input='n\nn\ne\ny\n')
     assert result.exit_code == 0, result.output
-    expected = '## Follow-ups\n\n**Proposed follow-up — Extract helper**\n\n- Consolidate parsing'
+    expected = '## Follow-ups (1)\n\n**Proposed follow-up — Extract helper**\n\n- Consolidate parsing'
     assert expected in result.output
     assert posted == [('repos/example/project/issues/77/comments', {'body': expected})]
+
+    # A saved draft can predate an issue with the same title.
+    def unavailable(repository):
+        raise subprocess.TimeoutExpired('gh', 60)
+
+    monkeypatch.setattr(cli, 'fetch_issue_titles', unavailable)
+    issues = runner.invoke(cli.app, [*args, '--issues-only'], input='y\n')
+    assert issues.exit_code == 1 and 'Could not check for existing issues' in issues.output
+    assert len(posted) == 1
+
+    monkeypatch.setattr(cli, 'fetch_issue_titles', lambda r: {'open': {124: 'Extract parser helper'}})
+    issues = runner.invoke(cli.app, [*args, '--issues-only'], input='y\nn\n\n')
+    assert issues.exit_code == 0 and 'Use #124' in issues.output and 'Create a separate issue' in issues.output
+    assert len(posted) == 1
+
+    monkeypatch.setattr(cli, 'fetch_issue_titles', lambda r: {'open': {123: 'Extract   HELPER'}, 'recently_closed': {}})
+    issues = runner.invoke(cli.app, [*args, '--issues-only'], input='y\ny\n')
+    assert issues.exit_code == 0 and 'Use #123' in issues.output
+    assert cli.load_published(run_dir)['issues']['issue-1']['number'] == 123
+    assert len(posted) == 1
 
     # A legacy pending review already included the summary when it was uploaded.
     (run_dir / 'published.json').write_text(json.dumps({'issues': {}, 'review': {'id': 88}}))
@@ -775,7 +806,6 @@ def test_fix_runs_in_isolated_worktree_and_exports_patch_and_branch(monkeypatch,
         ],
     })
 
-    roles_by_prompt = {p.read_text().splitlines()[0]: p.stem for p in (cli.ROOT/'agents').glob('*.md')}
     real_run = subprocess.run
     fix_calls = []
 
@@ -783,7 +813,7 @@ def test_fix_runs_in_isolated_worktree_and_exports_patch_and_branch(monkeypatch,
         if args[0] not in ('codex', 'claude'):
             return real_run(args, **kwargs)
         prompt = kwargs['input']
-        role = roles_by_prompt[prompt.splitlines()[0]]
+        role = skill_role(prompt)
         if role == 'scope-triage':
             return subprocess.CompletedProcess(args, 0, stdout=triage_reply, stderr='')
         if role == 'fixer':
