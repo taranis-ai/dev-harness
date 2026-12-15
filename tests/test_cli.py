@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -609,6 +610,52 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
     assert pub_again.exit_code == 0, pub_again.output
     assert not posted
     assert 'already published' in pub_again.output
+
+
+def test_publish_last_keeps_the_numbered_choices_stable_across_parallel_runs(monkeypatch, tmp_path):
+    monkeypatch.setattr(cli, 'STATE', tmp_path)
+    runner = CliRunner()
+    args = ['publish', 'last', '--comment-only']
+    empty = runner.invoke(cli.app, args)
+    assert empty.exit_code == 0 and 'No recent reviews' in empty.output
+
+    def save_review(pr):
+        directory = tmp_path / f'run-{pr}'
+        directory.mkdir()
+        run = cli.ReviewRun(repo=tmp_path, base='main', pr=pr, provider='', pr_url=f'https://github.com/example/project/pull/{pr}')
+        with cli.locked_run(directory, cli.Checkpoint(run=run, fingerprint='saved')):
+            report = directory / 'review.md'
+            report.write_text('Reviewed.')
+            os.utime(report, (pr, pr))
+            (directory / 'github-comment.md').write_text(f'Comment for PR {pr}')
+        return directory
+
+    for pr in range(11, 17):
+        save_review(pr)
+    published = save_review(17)
+    cli.save_published(published, {'comment': {'id': 42, 'url': 'https://example.com/42'}})
+    (published / 'github-inline.json').write_text(json.dumps({'comments': [{'body': 'Pending'}]}))
+    cancel = runner.invoke(cli.app, args, input='\n')
+    assert cancel.exit_code == 0 and 'Run ID:' not in cancel.output
+    assert 'PR #17' not in cancel.output and 'PR #11' not in cancel.output
+    assert cancel.output.index('PR #16') < cancel.output.index('PR #15')
+
+    prompt = cli.typer.prompt
+
+    def finish_another_review(label, **kwargs):
+        if label.startswith('Choose a review'):
+            save_review(18)
+        return prompt(label, **kwargs)
+
+    monkeypatch.setattr(cli.typer, 'prompt', finish_another_review)
+    posted = []
+    monkeypatch.setattr('harness.github.github_post', lambda endpoint, payload: (
+        posted.append((endpoint, payload)) or {'id': 90, 'html_url': 'https://example.com/90'}
+    ))
+    result = runner.invoke(cli.app, args, input='2\ny\n')
+    assert result.exit_code == 0, result.output
+    assert 'Run ID: run-15' in result.output
+    assert posted == [('repos/example/project/issues/15/comments', {'body': 'Comment for PR 15'})]
 
 
 def test_publish_saved_drafts_independently(monkeypatch, tmp_path):

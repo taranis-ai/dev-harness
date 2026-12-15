@@ -426,7 +426,8 @@ def github_review_findings(
 
     if not groups or not output:
         return active, ''
-    sections = ['## Follow-ups', 'The following items are tracked separately.']
+    count = sum(len(lines) for lines in groups.values())
+    sections = [f'## Follow-ups ({count})', 'The following items are tracked separately.']
     for index, lines in sorted(groups.items()):
         marker = follow_up_issue_marker(output.follow_up_issues[index - 1], index)
         sections.append(marker + '\n\n' + '\n'.join(lines))
@@ -476,7 +477,7 @@ def github_review_drafts(
             outside_diff.append(render_finding(finding, github_blob_url=github_blob_url, heading='###'))
     sections = []
     if outside_diff:
-        sections.extend(['## Requested changes', *outside_diff])
+        sections.extend([f'## Additional findings outside the diff ({len(outside_diff)})', *outside_diff])
     if follow_ups:
         sections.append(follow_ups)
     comment = '\n\n'.join(sections)
@@ -532,6 +533,18 @@ def issue_drafts(triage: TriageResult | None, *, repository: str = '', run_id: s
             block.append(f'```sh\n{shlex.join(create_cmd)}\n```')
         blocks.append('\n\n'.join(block))
     return '\n\n'.join(blocks).strip() + '\n', drafts
+
+
+def label_saved_comment(body: str) -> str:
+    """Add counts to the original unnumbered sections of saved PR comments."""
+    outside, heading, follow_ups = body.partition('## Follow-ups\n')
+    if outside.startswith('## Requested changes\n'):
+        count = outside.count('\n### ')
+        outside = outside.replace('## Requested changes', f'## Additional findings outside the diff ({count})', 1)
+    if heading:
+        count = sum(line.startswith('- ') for line in follow_ups.splitlines())
+        heading = f'## Follow-ups ({count})\n'
+    return outside + heading + follow_ups
 
 
 def apply_published_issue_links(body: str, drafts: list[dict], published_issues: dict[str, dict]) -> str:

@@ -60,6 +60,11 @@ def create_pr_comment(repository, pr, body):
     return {'id': created['id'], 'url': created['html_url']}
 
 
+def fetch_pr_head(repository, pr):
+    pull, = github_pages(f'repos/{repository}/pulls/{pr}')
+    return pull['head']['sha']
+
+
 def fetch_pr_diff_ranges(repository, pr, head):
     """Return inclusive right-side line ranges from GitHub's patch for the reviewed head."""
     pages = github_pages(f'repos/{repository}/pulls/{pr}/files?per_page=100')

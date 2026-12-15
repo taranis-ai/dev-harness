@@ -176,11 +176,18 @@ or categories stay separate, as do ambiguous matches where a reviewer reports
 multiple findings with the same key. If a reviewer sends an unstructured
 response, the combined report includes its text under that reviewer's result.
 
-Run the interactive publisher from any directory.
+Run the interactive publisher from any directory. Use `last` to choose a review
+by number, or supply a specific run ID.
 
 ```sh
+harness publish last
 harness publish <run-id>
 ```
+
+The numbered list shows up to five reviews with unpublished drafts across
+terminals, newest report first. Each row shows the local report time, PR number
+or checkout path, and available actions. The numbers stay fixed while you
+choose. Press Enter or `q` to cancel. The single-action flags also filter the list.
 
 The harness prompts for each available action in order.
 

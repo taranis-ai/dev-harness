@@ -10,6 +10,7 @@ import tempfile
 import operator
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import partial
 from html import escape
 from pathlib import Path
 from typing import Annotated, TypedDict
@@ -23,11 +24,12 @@ from harness.checkpoints import (
     saved_results, saved_triage,
 )
 from harness.github import (
-    create_github_issue, create_pending_review, create_pr_comment, fetch_pr_diff_ranges, fetch_pr_discussion, link_sub_issue,
+    create_github_issue, create_pending_review, create_pr_comment, fetch_pr_diff_ranges, fetch_pr_discussion,
+    fetch_pr_head, link_sub_issue,
 )
 from harness.reports import (
     ReviewerResult, TriageResult, apply_published_issue_links, consolidated_findings, fix_format,
-    github_review_drafts, issue_drafts, parse_fix, parse_review, parse_triage, render_combined_report,
+    github_review_drafts, issue_drafts, label_saved_comment, parse_fix, parse_review, parse_triage, render_combined_report,
     render_fix_report, render_follow_up, render_github_review, render_review, render_triage, review_format,
     triage_decisions_map, triage_format,
 )
@@ -324,7 +326,7 @@ def review_pull_request(run, settings, profile, workflow, directory, resume_from
                 try:
                     diff_ranges = fetch_pr_diff_ranges(github_remote[1], pr, head)
                 except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-                    typer.echo(f'Could not load inline comment locations: {exc}. Continuing with the review body.', err=True)
+                    typer.echo(f'Could not load inline comment locations: {exc}. Continuing with the PR comment.', err=True)
             return run_review(
                 worktree, run, settings, profile, workflow, run_dir, resume_from=resume_from,
                 discussion_json=discussion_json, github_blob_url=github_blob_url,
@@ -440,6 +442,8 @@ def run_review(cwd, run, settings, profile, workflow, run_dir=None, *, resume_fr
         raise ValueError(f'Review inputs changed. Run harness review --follow-up {run_dir.name} to review the current changes.')
 
     with locked_run(run_dir, None if resume_from else checkpoint):
+        action = 'Review resumed' if resume_from else 'Review started'
+        typer.echo(f'{action}: {datetime.now().astimezone():%Y-%m-%d %H:%M:%S %Z}')
         typer.echo(f'Run ID: {run_dir.name}\nReports: {run_dir}')
         (run_dir / 'checkpoints').mkdir(exist_ok=True)
         cached = saved_results(run_dir)
@@ -700,16 +704,104 @@ def edit_draft(text: str) -> str:
         return path.read_text(encoding='utf-8').strip() or text
 
 
+def load_publish_drafts(run_dir: Path, pr: int | None):
+    issues_path = run_dir / 'github-issues.json'
+    inline_path = run_dir / 'github-inline.json'
+    comment_path = run_dir / 'github-comment.md'
+    drafts = json.loads(issues_path.read_text(encoding='utf-8')) if issues_path.is_file() else []
+    payload = json.loads(inline_path.read_text(encoding='utf-8')) if inline_path.is_file() else {}
+    # Unpublished runs from before the split kept the summary in the pending review.
+    comment = payload.get('body', '')
+    if comment_path.is_file():
+        comment = comment_path.read_text(encoding='utf-8').removeprefix(f'# PR #{pr}\n\n').strip()
+    return drafts, payload, comment
+
+
+def pending_publications(actions, pr, published, drafts, payload, comment):
+    pending = []
+    if 'issues' in actions and any(draft['id'] not in published['issues'] for draft in drafts):
+        pending.append('issues')
+    if 'review' in actions and pr and payload.get('comments') and not published.get('review'):
+        pending.append('review')
+    if 'comment' in actions and pr and comment and 'comment' in published and not published['comment']:
+        pending.append('comment')
+    return pending
+
+
+def choose_recent_review(actions: set[str]) -> str:
+    reports = []
+    for report in STATE.glob('*/review.md'):
+        try:
+            reports.append((report.stat().st_mtime, report.parent))
+        except FileNotFoundError:
+            continue
+
+    choices = {}
+    for saved_at, directory in sorted(reports, reverse=True):
+        try:
+            run = load_checkpoint(directory).run
+            published = load_published(directory)
+            drafts, payload, comment = load_publish_drafts(directory, run.pr)
+            pending = pending_publications(actions, run.pr, published, drafts, payload, comment)
+        except (OSError, sqlite3.Error, ValueError, KeyError):
+            continue
+        if not pending:
+            continue
+        target = run.pr_url.removeprefix('https://github.com/').replace('/pull/', ' PR #') or f'{run.repo} (local)'
+        saved = datetime.fromtimestamp(saved_at).astimezone()
+        number = str(len(choices) + 1)
+        choices[number] = directory.name
+        typer.echo(f'{number}. {saved:%Y-%m-%d %H:%M:%S %Z}  {target}  ({", ".join(pending)})')
+        if len(choices) == 5:
+            break
+    if not choices:
+        typer.echo('No recent reviews with unpublished drafts found.')
+        raise typer.Exit()
+
+    while True:
+        selection = typer.prompt(f'Choose a review [1-{len(choices)}, q to quit]', default='q', show_default=False)
+        selection = selection.strip().lower()
+        if selection in ('q', 'quit'):
+            raise typer.Exit()
+        if selection in choices:
+            return choices[selection]
+        typer.echo('Choose a number from the list or q to quit.')
+
+
+def check_pr_head(run_dir: Path, repository: str, pr: int | None, reviewed_head: str | None):
+    if pr is None:
+        return
+    follow_up = f'harness review --follow-up {run_dir.name}'
+    if not reviewed_head:
+        raise ValueError(f'The reviewed commit for PR #{pr} is missing. Run {follow_up}.')
+    try:
+        current_head = fetch_pr_head(repository, pr)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        raise ValueError(f'Could not verify the current commit for {repository} PR #{pr}. Retry publishing.') from exc
+    if current_head != reviewed_head:
+        raise ValueError(
+            f'{repository} PR #{pr} has changed since review '
+            f'(reviewed {reviewed_head[:12]}, current {current_head[:12]}).\n'
+            f'Review the latest changes with: {follow_up}'
+        )
+
+
 @app.command()
 def publish(
-    run_id: str,
+    run_id: Annotated[str, typer.Argument(help='Run ID or "last" to choose from recent reviews.')],
     issues_only: Annotated[bool, typer.Option('--issues-only', help='Only publish follow-up issue drafts.')] = False,
     review_only: Annotated[bool, typer.Option('--review-only', help='Only create the pending inline review.')] = False,
     comment_only: Annotated[bool, typer.Option('--comment-only', help='Only post the PR conversation comment.')] = False,
 ):
     """Confirm follow-up issues, a pending inline review and a public PR comment separately."""
-    if sum((issues_only, review_only, comment_only)) > 1:
+    flags = {'issues': issues_only, 'review': review_only, 'comment': comment_only}
+    selected = {name for name, enabled in flags.items() if enabled}
+    if len(selected) > 1:
         raise typer.BadParameter('Choose only one of --issues-only, --review-only or --comment-only.')
+    actions = selected or set(flags)
+    if run_id == 'last':
+        run_id = choose_recent_review(actions)
+        typer.echo(f'Run ID: {run_id}')
     run_dir, checkpoint = previous_run(run_id)
     pr = checkpoint.run.pr
     pr_url = checkpoint.run.pr_url
@@ -724,40 +816,40 @@ def publish(
     try:
         with locked_run(run_dir):
             published = load_published(run_dir)
-            issues_path = run_dir / 'github-issues.json'
-            inline_path = run_dir / 'github-inline.json'
-            comment_path = run_dir / 'github-comment.md'
-            drafts = json.loads(issues_path.read_text(encoding='utf-8')) if issues_path.is_file() else []
-            payload = json.loads(inline_path.read_text(encoding='utf-8')) if inline_path.is_file() else {}
-            # Unpublished runs from before the split kept the summary in the pending review.
-            comment = payload.get('body', '')
-            if comment_path.is_file():
-                comment = comment_path.read_text(encoding='utf-8').removeprefix(f'# PR #{pr}\n\n').strip()
+            drafts, payload, comment = load_publish_drafts(run_dir, pr)
 
-            has_issues = drafts and not (review_only or comment_only)
-            has_review = pr and payload.get('comments') and not (issues_only or comment_only)
-            has_comment = pr and comment and not (issues_only or review_only)
+            has_issues = 'issues' in actions and drafts
+            has_review = 'review' in actions and pr and payload.get('comments')
+            has_comment = 'comment' in actions and pr and comment
             if not (has_issues or has_review or has_comment):
                 typer.echo('No publishable drafts found for this run.')
                 return
+            reviewed_head = payload.get('commit_id')
+            discussion_path = run_dir / 'pr-discussion.json'
+            if pr and not reviewed_head and discussion_path.is_file():
+                reviewed_head = json.loads(discussion_path.read_text(encoding='utf-8')).get('head')
+            check_head = partial(check_pr_head, run_dir, repository, pr, reviewed_head)
+            # A new commit can arrive while the user reads or edits a draft.
+            if pending_publications(actions, pr, published, drafts, payload, comment):
+                check_head()
             if has_issues:
-                publish_issues(run_dir, repository, drafts, published)
+                publish_issues(run_dir, repository, drafts, published, check_head)
             if has_review:
                 # Early drafts also embedded follow-up issue references in individual threads.
                 if 'body' in payload:
                     del payload['body']
                     for item in payload['comments']:
                         item['body'] = apply_published_issue_links(item['body'], drafts, published['issues'])
-                publish_pending_review(run_dir, repository, pr, payload, published)
+                publish_pending_review(run_dir, repository, pr, payload, published, check_head)
             if has_comment:
-                publish_pr_comment(run_dir, repository, pr, comment, drafts, published)
+                publish_pr_comment(run_dir, repository, pr, comment, drafts, published, check_head)
     except (OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError) as exc:
         detail = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else str(exc)
         typer.echo(f'Could not publish run {run_id}: {detail}', err=True)
         raise typer.Exit(1) from exc
 
 
-def publish_issues(run_dir, repository, drafts, published):
+def publish_issues(run_dir, repository, drafts, published, check_head):
     for idx, draft in enumerate(drafts, 1):
         draft_id = draft['id']
         existing = published['issues'].get(draft_id)
@@ -782,6 +874,7 @@ def publish_issues(run_dir, repository, drafts, published):
                 continue
             if choice == 'n':
                 break
+            check_head()
             try:
                 created = create_github_issue(repository, title, body, labels)
             except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
@@ -804,7 +897,7 @@ def publish_issues(run_dir, repository, drafts, published):
             break
 
 
-def publish_pending_review(run_dir, repository, pr, payload, published):
+def publish_pending_review(run_dir, repository, pr, payload, published, check_head):
     if published.get('review'):
         url = published['review'].get('url') or f'PR #{pr}'
         typer.echo(f'Skipping pending review (already published: {url})')
@@ -816,6 +909,7 @@ def publish_pending_review(run_dir, repository, pr, payload, published):
         typer.echo(f"  - {comment['path']}:{comment['line']} — {headline}")
     if prompt_publish_choice(f'Create pending review on PR #{pr}?') == 'n':
         return
+    check_head()
     created = create_pending_review(repository, pr, payload)
     published['review'] = created
     save_published(run_dir, published)
@@ -823,14 +917,14 @@ def publish_pending_review(run_dir, repository, pr, payload, published):
     typer.echo(f'Created pending review on PR #{pr}{suffix}')
 
 
-def publish_pr_comment(run_dir, repository, pr, body, drafts, published):
+def publish_pr_comment(run_dir, repository, pr, body, drafts, published, check_head):
     if 'comment' not in published:
         typer.echo('Skipping PR comment (the legacy pending review was already created).')
         return
     if published['comment']:
         typer.echo(f'Skipping PR comment (already published: {published["comment"]["url"]})')
         return
-    body = apply_published_issue_links(body, drafts, published['issues'])
+    body = apply_published_issue_links(label_saved_comment(body), drafts, published['issues'])
     while True:
         typer.echo(f'\n--- PR conversation comment on {repository} PR #{pr} ---')
         typer.echo(body)
@@ -840,6 +934,7 @@ def publish_pr_comment(run_dir, repository, pr, body, drafts, published):
         if choice == 'y':
             break
         body = edit_draft(body)
+    check_head()
     created = create_pr_comment(repository, pr, body)
     published['comment'] = created
     save_published(run_dir, published)
@@ -944,6 +1039,7 @@ def fix(
         if checkpoint.run.pr is not None else checkout_local_worktree(checkpoint.run.repo, fix_dir)
     )
 
+    typer.echo(f'Fix started: {datetime.now().astimezone():%Y-%m-%d %H:%M:%S %Z}')
     typer.echo(f'Fix directory: {fix_dir}')
     typer.echo(f'{fixer_role}: started ({label}) for {len(assigned)} finding(s)')
     try:
