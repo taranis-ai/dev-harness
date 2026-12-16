@@ -446,6 +446,40 @@ def test_daybreak_is_reserved_for_codex_security(role, provider):
         cli.Settings.model_validate({'default_provider': provider, 'agents': {role: {'daybreak': True}}})
 
 
+def test_large_codex_review_and_triage_use_checkout_and_resume_checks_diff(monkeypatch, tmp_path):
+    repo = tmp_path / 'repo'
+    cli.git(tmp_path, 'init', str(repo))
+    cli.git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'Base')
+    base = cli.git(repo, 'rev-parse', 'HEAD')
+    data = repo / 'data.txt'
+    data.write_text('large change\n' * 85_000)
+    cli.git(repo, 'add', data.name)
+    real_run = subprocess.run
+    prompts = {}
+
+    def fake_run(args, **kwargs):
+        if args[0] != 'codex':
+            return real_run(args, **kwargs)
+        role = skill_role(kwargs['input'])
+        prompts[role] = kwargs['input']
+        reply = {'summary': 'OK', 'findings': []} if role == 'reviewer' else {'scope_summary': 'OK', 'decisions': []}
+        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(reply), stderr='')
+
+    monkeypatch.setattr(subprocess, 'run', fake_run)
+    run = cli.ReviewRun(repo=repo, base='HEAD', provider='codex', pr=None)
+    workflow = {'agents': ['reviewer'], 'triage': 'scope-triage'}
+    args = (repo, run, cli.Settings(), {}, workflow, tmp_path)
+    assert cli.run_review(*args)[0]
+    assert set(prompts) == {'reviewer', 'scope-triage'}
+    for prompt in prompts.values():
+        assert len(prompt) <= 1_048_576
+        assert f'git diff --full-index --no-ext-diff {base} --' in prompt
+
+    data.write_text('other change\n' * 85_000)
+    with pytest.raises(ValueError, match='Review inputs changed'):
+        cli.run_review(*args, resume_from=cli.load_checkpoint(tmp_path))
+
+
 def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
     git = cli.git
     remote = tmp_path / 'remote'

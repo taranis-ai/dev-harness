@@ -390,7 +390,10 @@ locally. Reviews include tracked staged, unstaged and branch changes relative
 to the merge base, but not untracked files. Keep the checkout stable while a
 review runs.
 
-Prompts and diffs are streamed to providers through stdin. For review and triage
+The harness streams prompts and diffs through stdin. If a review or triage
+prompt would exceed Codex's 1,048,576-character limit, the harness directs
+Codex to inspect the diff by path in the checkout. Resume still checks the
+full diff for changes. For review and triage
 roles, Codex requests a read-only sandbox, Claude restricts built-in tools to
 read-only inspection, and Antigravity runs in plan mode inside its terminal
 sandbox with file writes, shell commands, web access, and MCP tools denied. For
