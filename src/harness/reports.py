@@ -103,8 +103,11 @@ class OutOfScopeChange(BaseModel):
 class FollowUpIssueDraft(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
 
-    title: str = Field(min_length=1)
-    body: str = Field(min_length=1)
+    title: str = Field(min_length=1, description='Name the observable problem or desired outcome.')
+    body: str = Field(
+        min_length=1,
+        description='Explain the context, problem, impact and expected behavior for someone who has not read the review.',
+    )
     labels: list[str] = Field(default_factory=list)
     parent_issue: int | None = Field(default=None, gt=0)
 
