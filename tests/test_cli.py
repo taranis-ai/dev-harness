@@ -49,6 +49,8 @@ agents:
             return 'abc123'
         if args[0] == 'diff':
             return 'private diff'
+        if args[0] == 'log':
+            return ''
         raise AssertionError(args)
 
     commands = {}
@@ -897,3 +899,86 @@ def test_fix_runs_in_isolated_worktree_and_exports_patch_and_branch(monkeypatch,
     assert cli.git(repo, 'branch', '--show-current') == 'main'
     assert 'other = 2' in cli.git(repo, 'show', 'fix/cleanup:app.py')
     assert app_file.read_text() == 'value = 10\nother = 20\n'
+
+
+def test_pr_rereview_scopes_to_posted_findings_and_post_review_commits(monkeypatch, tmp_path, harness_root):
+    git = cli.git
+    remote = tmp_path / 'remote'
+    git(tmp_path, 'init', '-b', 'main', str(remote))
+    git(remote, 'config', 'user.name', 'Test')
+    git(remote, 'config', 'user.email', 'test@example.com')
+    (remote / 'base.txt').write_text('base\n')
+    git(remote, 'add', 'base.txt')
+    git(remote, 'commit', '-m', 'Base')
+    git(remote, 'switch', '-c', 'feature')
+    (remote / 'initial.py').write_text('initial_change = 1\n')
+    git(remote, 'add', 'initial.py')
+    git(remote, 'commit', '-m', 'Initial PR commit')
+    first_pr_commit = git(remote, 'rev-parse', 'HEAD')
+    (remote / 'fix.py').write_text('addressed_fix = 2\n')
+    git(remote, 'add', 'fix.py')
+    git(remote, 'commit', '-m', 'Address review comment')
+    git(remote, 'update-ref', 'refs/pull/42/head', 'HEAD')
+    pr_head = git(remote, 'rev-parse', 'HEAD')
+    git(remote, 'switch', 'main')
+
+    repo = tmp_path / 'repo'
+    git(tmp_path, 'clone', str(remote), str(repo))
+    origin = 'https://github.com/example/project.git'
+    git(repo, 'remote', 'set-url', 'origin', origin)
+    git(repo, 'config', f'url.{remote.as_uri()}.insteadOf', origin)
+    git(repo, 'fetch', 'origin', 'main')
+
+    discussion = {
+        'head': pr_head,
+        'url': 'https://github.com/example/project/pull/42',
+        'title': 'Add feature',
+        'body': 'Fixes #10',
+        'linked_issues': [],
+        'comments': [],
+        'reviews': [{
+            'author': 'reviewer', 'state': 'CHANGES_REQUESTED', 'body': 'Please fix initial.py',
+            'commit_id': first_pr_commit, 'submitted_at': '2026-12-17T01:00:00Z',
+            'html_url': 'https://github.com/example/project/pull/42#pullrequestreview-1',
+        }],
+        'inline_comments': [{
+            'author': 'reviewer', 'body': 'Handle edge case here.', 'path': 'initial.py', 'line': 1,
+            'commit_id': first_pr_commit, 'original_commit_id': first_pr_commit,
+            'created_at': '2026-12-17T01:00:00Z', 'resolved': False, 'outdated': False,
+            'html_url': 'https://github.com/example/project/pull/42#discussion_r1',
+        }],
+    }
+    captured_prompts = []
+    real_run = subprocess.run
+
+    def fake_run(args, **kwargs):
+        if args[0] != 'codex':
+            return real_run(args, **kwargs)
+        captured_prompts.append(kwargs['input'])
+        return subprocess.CompletedProcess(args, 0, stdout=json.dumps({'summary': 'Verified.', 'findings': []}), stderr='')
+
+    (harness_root / 'workflows/review.yaml').write_text('agents: [reviewer]\n')
+    monkeypatch.setattr(cli, 'ROOT', harness_root)
+    monkeypatch.setattr(cli, 'CONFIG', tmp_path / 'config')
+    monkeypatch.setattr(cli, 'STATE', tmp_path / 'state')
+    monkeypatch.setattr(cli, 'fetch_pr_discussion', lambda repository, pr: discussion)
+    monkeypatch.setattr(cli, 'fetch_pr_diff_ranges', lambda repository, pr, head: {'fix.py': [(1, 1)]})
+    monkeypatch.setattr(subprocess, 'run', fake_run)
+
+    runner = CliRunner()
+    bounded = runner.invoke(cli.app, ['review', '--repo', str(repo), '--pr', '42', '--no-triage'])
+    assert bounded.exit_code == 0, bounded.output
+    assert 'Existing PR review findings detected: running bounded re-review' in bounded.output
+    assert len(captured_prompts) == 1
+    assert 'Do NOT re-audit unchanged parts of the PR' in captured_prompts[0]
+    assert '+addressed_fix = 2' in captured_prompts[0]
+    assert '+initial_change = 1' not in captured_prompts[0]
+
+    captured_prompts.clear()
+    full_run = runner.invoke(cli.app, ['review', '--repo', str(repo), '--pr', '42', '--no-triage', '--full'])
+    assert full_run.exit_code == 0, full_run.output
+    assert 'running bounded re-review' not in full_run.output
+    assert len(captured_prompts) == 1
+    assert 'Do NOT re-audit unchanged parts of the PR' not in captured_prompts[0]
+    assert '+initial_change = 1' in captured_prompts[0]
+    assert '+addressed_fix = 2' in captured_prompts[0]

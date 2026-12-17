@@ -20,6 +20,9 @@ class ReviewRun(BaseModel):
     parent: str = ''
     previous: dict[str, list[Finding]] = {}
     triage: bool = True
+    head: str = ''
+    parent_head: str = ''
+    full: bool = False
 
 
 class Checkpoint(BaseModel):

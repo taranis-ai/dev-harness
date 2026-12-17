@@ -280,3 +280,64 @@ def test_follow_ups_share_one_pr_comment_without_a_pending_review(tmp_path):
         assert finding.title in comment
         assert f'{url}/a.py#L{finding.line}' in comment
     assert (tmp_path / 'github-review.md').read_text() == comment
+
+
+def test_follow_up_uses_incremental_diff_and_strict_prompt(monkeypatch, tmp_path, harness_root):
+    repo = tmp_path / 'repo'
+    cli.git(tmp_path, 'init', '-b', 'main', str(repo))
+    (repo / 'base.txt').write_text('base\n')
+    cli.git(repo, 'add', 'base.txt')
+    cli.git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'Base')
+    cli.git(repo, 'switch', '-c', 'feature')
+    (repo / 'first.py').write_text('first_commit_value = 1\n')
+    cli.git(repo, 'add', 'first.py')
+    cli.git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'First change')
+
+    state = tmp_path / 'state'
+    (harness_root / 'workflows/review.yaml').write_text('agents: [reviewer]\n')
+    monkeypatch.setattr(cli, 'STATE', state)
+    monkeypatch.setattr(cli, 'ROOT', harness_root)
+    monkeypatch.setattr(cli, 'CONFIG', tmp_path / 'config')
+
+    finding = {
+        'category': 'correctness', 'path': 'first.py', 'line': 1, 'severity': 'medium',
+        'title': 'Wrong initial value', 'evidence': 'Uses 1.', 'recommendation': 'Use 2.',
+    }
+    prompts = []
+    replies = [
+        {'summary': 'Initial review.', 'findings': [finding]},
+        {'summary': 'Follow-up.', 'findings': [], 'assessments': [{'number': 1, 'status': 'addressed', 'evidence': 'Fixed.'}]},
+        {'summary': 'Full follow-up.', 'findings': [], 'assessments': [{'number': 1, 'status': 'addressed', 'evidence': 'Fixed.'}]},
+    ]
+    real_run = subprocess.run
+
+    def fake_run(args, **kwargs):
+        if args[0] != 'codex':
+            return real_run(args, **kwargs)
+        prompts.append(kwargs['input'])
+        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(replies.pop(0)), stderr='')
+
+    monkeypatch.setattr(subprocess, 'run', fake_run)
+    runner = CliRunner()
+    first = runner.invoke(cli.app, ['review', '--repo', str(repo), '--base', 'main', '--no-triage'])
+    assert first.exit_code == 0, first.output
+    (parent,) = state.iterdir()
+    assert '+first_commit_value = 1' in prompts[0]
+    assert 'Commit messages since' in prompts[0] and 'First change' in prompts[0]
+
+    # Push a second commit addressing the finding.
+    (repo / 'second.py').write_text('second_commit_fix = 2\n')
+    cli.git(repo, 'add', 'second.py')
+    cli.git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'Fix finding')
+
+    follow_up = runner.invoke(cli.app, ['review', '--follow-up', parent.name, '--no-triage'])
+    assert follow_up.exit_code == 0, follow_up.output
+    assert 'Do NOT re-review unchanged parts of the PR' in prompts[1]
+    assert '+second_commit_fix = 2' in prompts[1]
+    assert '+first_commit_value = 1' not in prompts[1]
+
+    full_follow_up = runner.invoke(cli.app, ['review', '--follow-up', parent.name, '--no-triage', '--full'])
+    assert full_follow_up.exit_code == 0, full_follow_up.output
+    assert 'Do NOT re-review unchanged parts of the PR' not in prompts[2]
+    assert '+first_commit_value = 1' in prompts[2]
+    assert '+second_commit_fix = 2' in prompts[2]
