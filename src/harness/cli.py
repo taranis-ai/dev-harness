@@ -9,11 +9,12 @@ import shutil
 import tempfile
 import operator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
 from html import escape
 from pathlib import Path
-from typing import Annotated, TypedDict
+from typing import Annotated
 import typer
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
@@ -60,7 +61,8 @@ class Settings(BaseModel):
                     raise ValueError('Daybreak Blue requires the security role with the Codex provider.')
         return self
 
-class ReviewState(TypedDict):
+@dataclass
+class ReviewState:
     reports: Annotated[list[ReviewerResult], operator.add]
 
 
@@ -562,7 +564,7 @@ def run_review(cwd, run, settings, profile, workflow, run_dir=None, *, resume_fr
                 graph.add_node(role, execute)
                 graph.add_edge(START, role)
                 graph.add_edge(role, END)
-            reports.extend(graph.compile().invoke({'reports': []})['reports'])
+            reports.extend(graph.compile().invoke(ReviewState(reports=[]))['reports'])
 
         triage_result = None
         if triage_role and all(result.ok for result in reports):
