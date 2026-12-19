@@ -57,24 +57,24 @@ server or database is required.
 ```mermaid
 flowchart TD
     subgraph Inputs["Inputs & Configuration"]
-        SRC["Local changes or GitHub PR (--pr)"]
-        CFG["Personal config (~/.config/dev-harness/config.yaml)"]
-        PROF["Project profile (local ~/.config or projects/)"]
+        SRC["Local diff or<br/>GitHub PR (--pr)"]
+        CFG["Personal config<br/>~/.config/dev-harness"]
+        PROF["Project profile<br/>local or projects/"]
     end
 
-    subgraph S1["Stage 1: Parallel read-only reviewers (LangGraph)"]
+    subgraph S1["Stage 1: Parallel read-only reviewers"]
         REV["reviewer"]
         SEC["security"]
-        OPT["Specialists (tester, database-concurrency, api-compatibility)"]
+        OPT["Specialists<br/>tester · db · api"]
     end
 
     subgraph S2["Stage 2: Scope triage (read-only)"]
-        TRI["scope-triage (fix_now / follow_up_issue / drop)"]
+        TRI["scope-triage<br/>fix_now · issue · drop"]
     end
 
-    subgraph Out["Saved run (~/.local/state/dev-harness/run-id/)"]
-        REP["review.md & per-role reports"]
-        GH["GitHub drafts (inline review, comment, follow-up issues)"]
+    subgraph Out["Saved run (~/.local/state/dev-harness/)"]
+        REP["review.md &<br/>per-role reports"]
+        GH["GitHub drafts<br/>inline · comment · issues"]
         CHK["checkpoint.sqlite3"]
     end
 
@@ -91,12 +91,12 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    RUN["harness review (--pr or local)"] --> REP["Inspect review.md"]
-    REP -->|"Share feedback"| PUB["harness publish (interactive GitHub upload)"]
-    REP -->|"Apply fixes locally"| FIX["harness fix (isolated worktree)"]
-    FIX --> PATCH["fix.patch (git -C repo apply) or --branch"]
-    PUB -->|"After fixes are pushed"| REREV["Bounded PR re-review (posted findings + new commits)"]
-    PATCH -->|"Verify fixes"| FU["harness review --follow-up (incremental diff)"]
+    RUN["harness review<br/>--pr or local"] --> REP["Inspect<br/>review.md"]
+    REP -->|"Share"| PUB["harness publish<br/>interactive upload"]
+    REP -->|"Fix locally"| FIX["harness fix<br/>isolated worktree"]
+    FIX --> PATCH["fix.patch or<br/>--branch"]
+    PUB -->|"After push"| REREV["Bounded PR re-review<br/>posted findings + fixes"]
+    PATCH -->|"Verify"| FU["harness review<br/>--follow-up"]
 ```
 
 ### Demos
