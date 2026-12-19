@@ -5,10 +5,10 @@ description: Review a diff or PR for concrete security regressions at trust boun
 
 # Review the trust boundary
 
-Assume good-faith analysts. External feeds, uploads and anonymous requests
-can still supply untrusted data. Trace the changed input through existing
-controls. If they already protect the operation, **ACCEPT**. Skip redundant
-checks and generic hardening.
+Follow the project's documented trust boundaries. Untrusted inputs (such as
+external data, uploads, or unauthenticated requests) can reach changed paths.
+Trace the changed input through existing controls. If they already protect
+the operation, **ACCEPT**. Skip redundant checks and generic hardening.
 
 Report only a reachable, material exposure or unauthorized action **introduced
 or exposed by the diff**. Ignore pre-existing issues in untouched code. Check

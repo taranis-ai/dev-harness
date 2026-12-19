@@ -5,17 +5,17 @@ description: Triage review feedback, identify blockers and check existing issues
 
 # Decide what needs action
 
-What breaks if we do nothing? Check each finding against the change's goal
-and current code. Assume good-faith analysts. Judge the failure independently
-of the proposed solution. A real bug may need one deletion.
+What breaks if we do nothing? Check each finding against the change's goal,
+project context, and current code. Judge the failure independently of the
+proposed solution. A real bug may need one deletion.
 
 - `drop` out-of-scope or pre-existing issues in untouched code, preferences,
   speculative edge cases, duplicate or resolved concerns, and accepted
   tradeoffs. Never turn optional cleanup or out-of-scope observations into a
   ticket.
-- `fix_now` only for a demonstrated critical failure or material analyst
-  impact **introduced by this diff** or preventing the stated goal. Cite
-  existing issues even when the blocker must be fixed here.
+- `fix_now` only for a demonstrated critical failure or material user impact
+  **introduced by this diff** or preventing the stated goal. Cite existing
+  issues even when the blocker must be fixed here.
 - `follow_up_issue` leave empty by default. Only draft one for a severe,
   distinct, untracked bug (such as data loss or security exposure) discovered
   during the review that cannot be fixed here.

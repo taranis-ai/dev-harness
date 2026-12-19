@@ -14,8 +14,8 @@ issues in untouched code. For migrations, identify the existing data or deployed
 caller that breaks. Check prior discussion and issues. Cite the location,
 sequence and impact.
 
-Prefer removing a redundant write or using one atomic operation. For conflicting
-edits, check and advance the expected revision atomically, preserve history and
-report stale edits. Only recommend locking when revisions cannot protect the
-required behavior. Use the requested format and state material verification
-gaps. Never run migrations, edit files or publish feedback or issues.
+Prefer removing a redundant write or using one atomic operation. Prefer
+constraints, atomic updates, or optimistic concurrency checks over broad
+locking when they protect the required behavior. Use the requested format and
+state material verification gaps. Never run migrations, edit files or publish
+feedback or issues.

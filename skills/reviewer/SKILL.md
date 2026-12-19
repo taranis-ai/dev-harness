@@ -11,8 +11,8 @@ review that means an empty findings list.
 
 Read the diff and only the surrounding code needed to verify it. For a local
 review, include staged and unstaged changes. Check prior feedback and linked
-issues to understand the change's goal. Trace a good-faith analyst's input to
-the result. Report only a broken critical path or material analyst impact
+issues to understand the change's goal. Trace a user's or caller's input to
+the result. Report only a broken critical path or material user impact
 **introduced by the diff or blocking the stated goal**. Ignore pre-existing
 issues in untouched code, simple duplication, deliberate tradeoffs, and
 unlikely edge cases. Omit optional suggestions, even from the summary.

@@ -4,7 +4,11 @@ base: origin/master
 context: >-
   Taranis AI uses Python, Flask, SQLAlchemy, PostgreSQL, HTMX and RQ.
   Respect existing architecture and repository instructions. Consider API,
-  worker and frontend interactions and database migration compatibility.
+  worker, client, and template interactions and database migration compatibility.
+  Assume good-faith authenticated analysts; treat external feeds, uploads, and
+  anonymous requests as untrusted. For conflicting edits, check and advance the
+  expected revision atomically, preserve history, and report stale edits; only
+  recommend locking when revisions cannot protect the required behavior.
 review_paths:
   database-concurrency:
     - src/core/core/model/

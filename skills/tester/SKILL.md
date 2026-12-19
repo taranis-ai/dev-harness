@@ -5,10 +5,10 @@ description: Review test coverage and decide whether a changed workflow needs a 
 
 # Check whether the workflow is protected
 
-Start with **no new test**. Trace the behavior a good-faith analyst or
-critical caller relies on. Search existing assertions, especially integration
-tests. If they catch the regression, **ACCEPT**. A new helper needs no test
-of its own just because it exists.
+Start with **no new test**. Trace the behavior a user or critical caller
+relies on. Search existing assertions, especially integration tests. If they
+catch the regression, **ACCEPT**. A new helper needs no test of its own just
+because it exists.
 
 Only flag a realistic, consequential failure **introduced by the diff** that
 would slip through. Ignore pre-existing test gaps in untouched code. Check
