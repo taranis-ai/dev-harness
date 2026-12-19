@@ -888,7 +888,10 @@ def test_fix_runs_in_isolated_worktree_and_exports_patch_and_branch(monkeypatch,
     assert not (fix_dir / 'worktree').exists()
     patch_text = (fix_dir / 'fix.patch').read_text()
     assert '-value = 10' in patch_text and '+value = 2' in patch_text
-    assert 'Fixed value and ran pytest.' in (fix_dir / 'fixer.md').read_text()
+    assert f'Apply with: git -C {shlex.quote(str(repo))} apply ' in fixed.output
+    fixer_report = (fix_dir / 'fixer.md').read_text()
+    assert 'Fixed value and ran pytest.' in fixer_report
+    assert f'git -C {shlex.quote(str(repo))} apply ' in fixer_report
 
     # Explicit --finding 2 with --no-shell and --branch creates a local branch without switching main.
     branched = runner.invoke(

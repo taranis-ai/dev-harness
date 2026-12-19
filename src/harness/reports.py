@@ -655,7 +655,7 @@ def parse_fix(output: str, expected_numbers: list[int]) -> FixOutput | None:
 
 
 def render_fix_report(
-    fix: FixOutput, assigned: list[tuple[int, Finding]], *, patch_path: str = '', branch: str = '',
+    fix: FixOutput, assigned: list[tuple[int, Finding]], *, patch_path: str = '', branch: str = '', repo: str = '',
 ) -> str:
     titles = {number: finding.title for number, finding in assigned}
     sections = ['# Fix summary', fix.summary]
@@ -668,7 +668,11 @@ def render_fix_report(
         sections.extend(['# Finding status', '\n'.join(lines)])
     next_steps = []
     if patch_path:
-        next_steps.append(f'- Apply locally: `git apply {shlex.quote(patch_path)}`')
+        apply_cmd = (
+            f'git -C {shlex.quote(repo)} apply {shlex.quote(patch_path)}'
+            if repo else f'git apply {shlex.quote(patch_path)}'
+        )
+        next_steps.append(f'- Apply locally: `{apply_cmd}`')
     if branch:
         next_steps.append(f'- Local branch created: `{branch}`')
     if next_steps:

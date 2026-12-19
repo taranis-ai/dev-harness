@@ -1203,6 +1203,7 @@ def fix(
             parsed, assigned,
             patch_path=str(patch_path) if patch_bytes else '',
             branch=created_branch,
+            repo=str(checkpoint.run.repo),
         )
         if parsed is not None else raw_report
     )
@@ -1217,7 +1218,7 @@ def fix(
         if created_branch:
             typer.echo(f'Created local branch: {created_branch}')
         else:
-            typer.echo(f'Apply with: git apply {shlex.quote(str(patch_path))}')
+            typer.echo(f'Apply with: git -C {shlex.quote(str(checkpoint.run.repo))} apply {shlex.quote(str(patch_path))}')
     else:
         typer.echo('No file changes were produced.')
     if not ok:
