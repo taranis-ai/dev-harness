@@ -99,6 +99,18 @@ flowchart LR
     PATCH -->|"Verify fixes"| FU["harness review --follow-up (incremental diff)"]
 ```
 
+### Demos
+
+**1. PR review (`harness review --pr`) and interactive publishing (`harness publish last`):**
+
+![PR review and interactive publish demo](docs/demo/review-publish.gif)
+
+**2. Isolated fix (`harness fix`), applying the patch, and follow-up verification (`harness review --follow-up`):**
+
+![Isolated fix and follow-up demo](docs/demo/fix-followup.gif)
+
+*(To regenerate these demos locally with [VHS](https://github.com/charmbracelet/vhs), run `vhs docs/demo/review.tape` and `vhs docs/demo/fix.tape` from the repository root.)*
+
 Install `uv` and sign in to at least one supported provider CLI:
 - **Codex** (`provider: codex`): `codex login`
 - **Claude Code** (`provider: claude`): run `claude` once to sign in
