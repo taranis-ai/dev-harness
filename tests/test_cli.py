@@ -1042,3 +1042,22 @@ def test_detect_loads_private_profiles_from_config_dir_with_precedence(monkeypat
     name, profile = cli.detect(repo)
     assert name == 'shared-app'
     assert profile['context'] == 'shared'
+
+
+def test_default_model_applies_only_to_default_provider_and_respects_overrides():
+    settings = cli.Settings.model_validate({
+        'default_provider': 'agy',
+        'default_model': 'gemini-4-neon-medium',
+        'agents': {
+            'security': {'model': 'gemini-4-neon-high'},
+            'tester': 'claude',
+            'fixer': {'provider': 'codex'},
+        },
+    })
+    assert cli.role_provider('reviewer', '', settings) == ('agy', 'gemini-4-neon-medium', False)
+    assert cli.role_provider('security', '', settings) == ('agy', 'gemini-4-neon-high', False)
+    assert cli.role_provider('tester', '', settings) == ('claude', None, False)
+    assert cli.role_provider('fixer', '', settings) == ('codex', None, False)
+    # CLI --provider override to another provider clears default_model.
+    assert cli.role_provider('reviewer', 'claude', settings) == ('claude', None, False)
+    assert cli.role_provider('reviewer', 'agy', settings) == ('agy', 'gemini-4-neon-medium', False)

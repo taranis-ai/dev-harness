@@ -51,6 +51,7 @@ class AgentSettings(BaseModel):
 
 class Settings(BaseModel):
     default_provider: str = 'codex'
+    default_model: str | None = Field(default=None, pattern=r'^\S+$')
     timeout: int = Field(default=1800, gt=0)
     agents: dict[str, str | AgentSettings] = {}
 
@@ -365,11 +366,18 @@ def review_pull_request(run, settings, profile, workflow, directory, resume_from
 def role_provider(role, override, settings):
     agent = settings.agents.get(role, settings.default_provider)
     if isinstance(agent, str):
-        return override or agent, None, False
+        configured = agent
+        if override and override != configured:
+            return override, None, False
+        model = settings.default_model if configured == settings.default_provider else None
+        return configured, model, False
     configured = agent.provider or settings.default_provider
     if override and override != configured:
         return override, None, False
-    return configured, agent.model, agent.daybreak
+    model = agent.model
+    if model is None and configured == settings.default_provider:
+        model = settings.default_model
+    return configured, model, agent.daybreak
 
 
 def review_roles(cwd, merge_base, profile, workflow, requested, required):

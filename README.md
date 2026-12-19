@@ -177,17 +177,34 @@ an interrupted run. Earlier Markdown-only runs lack the saved inputs and
 structured results these commands require. Start a fresh review to establish a
 checkpoint for that branch or PR.
 
-## Personal configuration
+## Personal configuration (Setup & Onboarding)
 
 Create `~/.config/dev-harness/config.yaml` (or use `XDG_CONFIG_HOME`). Supported
-provider names are `codex`, `claude`, and `agy`:
+provider names are `codex`, `claude`, and `agy`.
+
+### Minimal setup (recommended for getting started)
+
+To use one provider and model across all roles, two lines are enough:
+
+```yaml
+default_provider: agy
+default_model: gemini-4-neon-medium
+```
+
+Omit `default_model` to use the provider CLI's own default model. For Antigravity,
+run `agy models` to see the exact model IDs available to your account.
+
+### Per-role overrides
+
+You can also mix providers or models per role under `agents:` for any role in
+`workflows/review.yaml` (`reviewer`, `security`, `tester`,
+`database-concurrency`, `api-compatibility`, `scope-triage`, and `fixer`):
 
 ```yaml
 default_provider: codex
+default_model: gpt-6.2-astra
 timeout: 1800
 agents:
-  reviewer:
-    model: gpt-6.2-astra
   security:
     provider: codex
     model: gpt-5.6-sol
@@ -199,32 +216,29 @@ agents:
     provider: claude
 ```
 
-Each role in `workflows/review.yaml` (`reviewer`, `security`, `tester`,
-`database-concurrency`, `api-compatibility`, `scope-triage`, and `fixer`) can take a provider name or a
-mapping with `provider` and `model`. Omit `provider` to use `default_provider`,
-and omit `model` to use the provider CLI's configured default model. There is no
-global `default_model` setting, so to pin a specific model across all roles,
-list each role under `agents:`.
+Each role can take a provider name or a mapping with `provider` and `model`.
+Omit `provider` to use `default_provider`, and omit `model` to inherit
+`default_model` (when the role uses `default_provider`) or the provider CLI's
+own default model (when the role uses a different provider).
 
 Set `daybreak: true` on the Codex `security` role to request Daybreak Blue using
 your existing account access. Every other Codex reviewer explicitly requests
 standard access. Switching a role to another provider with `--provider` selects
 that provider's default model. A switch to Codex uses standard access.
 
-Set `model` on an Antigravity role to an exact model ID from `agy models`
-(such as `gemini-4-neon-medium` or `gemini-4-neon-high`). To use Antigravity
-by default, set `default_provider: agy` and give any Codex- or Claude-specific
-model overrides an explicit `provider`.
+Set `model` (or `default_model` with `default_provider: agy`) to an exact model
+ID from `agy models` (such as `gemini-4-neon-medium` or `gemini-4-neon-high`).
 
 Reports live under `~/.local/state/dev-harness` (or `XDG_STATE_HOME`). The
 combined report shows configured model overrides, and a failed role points to
 its individual report for details. Run from any terminal or IDE task.
 
-On a Linux desktop, the harness uses `notify-send` to show one notification
-after it saves the report for a review, follow-up, or retry. It names the
-repository and PR, gives the report path, and indicates if a reviewer failed.
-`harness doctor` shows whether `notify-send` is installed. A review running
-without a desktop session still writes its report and prints the path.
+On Linux (`notify-send`) and macOS (`osascript`), the harness shows one desktop
+notification after it saves the report for a review, follow-up, or retry. It
+names the repository and PR, gives the report path, and indicates if a reviewer
+failed. `harness doctor` shows whether the platform notifier is available. Set
+`DEV_HARNESS_NO_NOTIFY=1` to disable notifications; headless or SSH sessions
+skip notifications automatically and still write the report.
 
 ## Review reports
 
