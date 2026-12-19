@@ -52,6 +52,53 @@ Google's Antigravity CLI. It uses the provider's existing authentication
 and writes reports outside the repository under review. No separate API key,
 server or database is required.
 
+### Overview
+
+```mermaid
+flowchart TD
+    subgraph Inputs["Inputs & Configuration"]
+        SRC["Local changes or GitHub PR (--pr)"]
+        CFG["Personal config (~/.config/dev-harness/config.yaml)"]
+        PROF["Project profile (local ~/.config or projects/)"]
+    end
+
+    subgraph S1["Stage 1: Parallel read-only reviewers (LangGraph)"]
+        REV["reviewer"]
+        SEC["security"]
+        OPT["Specialists (tester, database-concurrency, api-compatibility)"]
+    end
+
+    subgraph S2["Stage 2: Scope triage (read-only)"]
+        TRI["scope-triage (fix_now / follow_up_issue / drop)"]
+    end
+
+    subgraph Out["Saved run (~/.local/state/dev-harness/run-id/)"]
+        REP["review.md & per-role reports"]
+        GH["GitHub drafts (inline review, comment, follow-up issues)"]
+        CHK["checkpoint.sqlite3"]
+    end
+
+    SRC --> S1
+    CFG --> S1
+    PROF --> S1
+    REV --> TRI
+    SEC --> TRI
+    OPT --> TRI
+    TRI --> REP
+    TRI --> GH
+    TRI --> CHK
+```
+
+```mermaid
+flowchart LR
+    RUN["harness review (--pr or local)"] --> REP["Inspect review.md"]
+    REP -->|"Share feedback"| PUB["harness publish (interactive GitHub upload)"]
+    REP -->|"Apply fixes locally"| FIX["harness fix (isolated worktree)"]
+    FIX --> PATCH["fix.patch (git -C repo apply) or --branch"]
+    PUB -->|"After fixes are pushed"| REREV["Bounded PR re-review (posted findings + new commits)"]
+    PATCH -->|"Verify fixes"| FU["harness review --follow-up (incremental diff)"]
+```
+
 Install `uv` and sign in to at least one supported provider CLI:
 - **Codex** (`provider: codex`): `codex login`
 - **Claude Code** (`provider: claude`): run `claude` once to sign in
