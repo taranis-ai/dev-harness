@@ -91,10 +91,14 @@ def normalize(url):
 
 def detect(cwd):
     remotes = [normalize(git(cwd, 'remote', 'get-url', r)) for r in git(cwd, 'remote').splitlines()]
-    for path in sorted((ROOT/'projects').glob('*/config.yaml')):
-        profile = load(path)
-        if set(remotes) & set(profile.get('git_remotes', [])):
-            return path.parent.name, profile
+    profile_dirs = (CONFIG / 'projects', ROOT / 'projects')
+    for base_dir in profile_dirs:
+        if not base_dir.is_dir():
+            continue
+        for path in sorted(base_dir.glob('*/config.yaml')):
+            profile = load(path)
+            if set(remotes) & set(profile.get('git_remotes', [])):
+                return path.parent.name, profile
     return 'default', {}
 
 

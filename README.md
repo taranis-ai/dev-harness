@@ -288,16 +288,20 @@ A clean PR review produces a standalone **ACCEPT** draft.
 
 ## Repository profiles
 
-Profiles under `projects/` select repository-specific context from normalized
-Git remote URLs. They define the canonical remote, base branch, architectural
-context and the paths that activate specialist reviewers.
+Profiles select repository-specific context from normalized Git remote URLs.
+They define the canonical remote, base branch, architectural context, threat
+model, and the paths that activate specialist reviewers.
+
+The harness searches two locations in order:
+1. `~/.config/dev-harness/projects/<name>/config.yaml` (or `$XDG_CONFIG_HOME/dev-harness/projects/<name>/config.yaml`) — for private repositories or local overrides that should not be committed to `dev-harness`.
+2. `projects/<name>/config.yaml` in this checkout — for shared public repository profiles.
 
 ```yaml
 git_remotes:
   - github.com/example/project
 base: origin/main
 context: >-
-  Describe the stack and the cross-cutting constraints reviewers must know.
+  Describe the stack, trust boundaries, and cross-cutting constraints reviewers must know.
 ```
 
 ## Adding more roles

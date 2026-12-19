@@ -1007,3 +1007,38 @@ def test_notification_command_supports_macos_and_linux(monkeypatch):
     monkeypatch.setenv('DISPLAY', ':0')
     cmd = cli.notification_command('Review finished — repo', '/tmp/a&b.md')
     assert cmd == ['notify-send', '--app-name=Dev Harness', '--', 'Review finished — repo', '/tmp/a&amp;b.md']
+
+
+def test_detect_loads_private_profiles_from_config_dir_with_precedence(monkeypatch, tmp_path):
+    repo = tmp_path / 'private-repo'
+    cli.git(tmp_path, 'init', '-b', 'main', str(repo))
+    cli.git(repo, 'remote', 'add', 'origin', 'git@github.com:org/private-app.git')
+
+    root = tmp_path / 'harness'
+    shared_dir = root / 'projects' / 'shared-app'
+    shared_dir.mkdir(parents=True)
+    (shared_dir / 'config.yaml').write_text(
+        'git_remotes:\n  - github.com/org/private-app\nbase: origin/main\ncontext: shared\n'
+    )
+
+    config = tmp_path / 'config'
+    private_dir = config / 'projects' / 'private-app'
+    private_dir.mkdir(parents=True)
+    (private_dir / 'config.yaml').write_text(
+        'git_remotes:\n  - github.com/org/private-app\nbase: origin/develop\ncontext: local private\n'
+    )
+
+    monkeypatch.setattr(cli, 'ROOT', root)
+    monkeypatch.setattr(cli, 'CONFIG', config)
+
+    # Local config profile takes precedence over shared repo profile.
+    name, profile = cli.detect(repo)
+    assert name == 'private-app'
+    assert profile['base'] == 'origin/develop'
+    assert profile['context'] == 'local private'
+
+    # Removing the local profile falls back to the shared repo profile.
+    (private_dir / 'config.yaml').unlink()
+    name, profile = cli.detect(repo)
+    assert name == 'shared-app'
+    assert profile['context'] == 'shared'
