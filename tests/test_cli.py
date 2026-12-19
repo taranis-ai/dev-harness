@@ -208,11 +208,12 @@ sys.exit({provider_exit})
     real_run = subprocess.run
 
     def record_notification(args, **kwargs):
-        if args[0] == 'notify-send':
+        if args[0] in ('notify-send', 'osascript'):
             notifications.append(args)
             raise subprocess.CalledProcessError(1, args, stderr='Desktop unavailable')
         return real_run(args, **kwargs)
 
+    monkeypatch.delenv('DEV_HARNESS_NO_NOTIFY', raising=False)
     monkeypatch.setenv('DISPLAY', ':99')
     monkeypatch.setattr(subprocess, 'run', record_notification)
     result = CliRunner().invoke(
@@ -985,3 +986,24 @@ def test_pr_rereview_scopes_to_posted_findings_and_post_review_commits(monkeypat
     assert 'Do NOT re-audit unchanged parts of the PR' not in captured_prompts[0]
     assert '+initial_change = 1' in captured_prompts[0]
     assert '+addressed_fix = 2' in captured_prompts[0]
+
+
+def test_notification_command_supports_macos_and_linux(monkeypatch):
+    monkeypatch.delenv('DEV_HARNESS_NO_NOTIFY', raising=False)
+    monkeypatch.delenv('SSH_CONNECTION', raising=False)
+    monkeypatch.delenv('SSH_TTY', raising=False)
+
+    monkeypatch.setattr(cli.sys, 'platform', 'darwin')
+    cmd = cli.notification_command('Review finished — repo', '/tmp/review.md')
+    assert cmd is not None and cmd[0] == 'osascript'
+    assert cmd[-2:] == ['Review finished — repo', '/tmp/review.md']
+
+    monkeypatch.setenv('SSH_CONNECTION', '1 2 3 4')
+    assert cli.notification_command('Review finished — repo', '/tmp/review.md') is None
+    monkeypatch.delenv('SSH_CONNECTION')
+
+    monkeypatch.setattr(cli.sys, 'platform', 'linux')
+    assert cli.notification_command('Review finished — repo', '/tmp/review.md') is None
+    monkeypatch.setenv('DISPLAY', ':0')
+    cmd = cli.notification_command('Review finished — repo', '/tmp/a&b.md')
+    assert cmd == ['notify-send', '--app-name=Dev Harness', '--', 'Review finished — repo', '/tmp/a&amp;b.md']

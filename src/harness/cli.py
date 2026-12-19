@@ -6,6 +6,7 @@ import shlex
 import sqlite3
 import subprocess
 import shutil
+import sys
 import tempfile
 import operator
 from contextlib import contextmanager
@@ -129,7 +130,8 @@ def command(provider, model=None, daybreak=False, access='read-only'):
 
 @app.command()
 def doctor():
-    for name in ('git', 'gh', 'codex', 'claude', 'agy', 'notify-send'):
+    notifier = 'osascript' if sys.platform == 'darwin' else 'notify-send'
+    for name in ('git', 'gh', 'codex', 'claude', 'agy', notifier):
         typer.echo(f'{name}: {shutil.which(name) or "not installed"}')
     typer.echo(f'Configuration: {CONFIG}')
     typer.echo(f'State: {STATE}')
@@ -605,14 +607,31 @@ def run_review(cwd, run, settings, profile, workflow, run_dir=None, *, resume_fr
         return complete, draft_command
 
 
-def notify_review_finished(run, report_path, complete):
+def notification_command(title: str, body: str) -> list[str] | None:
+    if os.environ.get('DEV_HARNESS_NO_NOTIFY'):
+        return None
+    if sys.platform == 'darwin':
+        if os.environ.get('SSH_CONNECTION') or os.environ.get('SSH_TTY'):
+            return None
+        return [
+            'osascript', '-e',
+            'on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run',
+            '--', title, body,
+        ]
     if not any(os.environ.get(key) for key in ('DBUS_SESSION_BUS_ADDRESS', 'DISPLAY', 'WAYLAND_DISPLAY')):
-        return
+        return None
+    return ['notify-send', '--app-name=Dev Harness', '--', title, escape(body)]
+
+
+def notify_review_finished(run, report_path, complete):
     subject = run.repo.name + (f' PR #{run.pr}' if run.pr else '')
     title = f'Review {"finished" if complete else "incomplete"} — {subject}'
+    cmd = notification_command(title, str(report_path))
+    if cmd is None:
+        return
     try:
         subprocess.run(
-            ['notify-send', '--app-name=Dev Harness', '--', title, escape(str(report_path))],
+            cmd,
             stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True, timeout=3,
         )
     except (OSError, subprocess.SubprocessError) as exc:
