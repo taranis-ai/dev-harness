@@ -111,21 +111,51 @@ flowchart LR
 
 *(To regenerate these demos locally with [VHS](https://github.com/charmbracelet/vhs), run `vhs docs/demo/review.tape` and `vhs docs/demo/fix.tape` from the repository root.)*
 
-Install `uv` and sign in to at least one supported provider CLI:
-- **Codex** (`provider: codex`): `codex login`
-- **Claude Code** (`provider: claude`): run `claude` once to sign in
-- **Antigravity CLI** (`provider: agy`): [Antigravity CLI setup](https://antigravity.google/docs/getting-started/?tab=cli) (if installed to `~/.local/bin`, make sure `~/.local/bin` is on your `PATH`)
+### Installation & shell setup
 
-From the dev-harness checkout, install the harness and verify your setup:
+1. **Install `uv` and sign in to at least one supported provider CLI:**
+   - **Codex** (`provider: codex`): `codex login`
+   - **Claude Code** (`provider: claude`): run `claude` once to sign in
+   - **Antigravity CLI** (`provider: agy`): [Antigravity CLI setup](https://antigravity.google/docs/getting-started/?tab=cli) (if installed to `~/.local/bin`, make sure `~/.local/bin` is on your `PATH`)
 
-```sh
-uv sync
-uv tool install --editable .
-harness doctor
-cd /path/to/taranis-ai
-harness info
-harness review --provider codex
-```
+2. **Install the `harness` CLI from this checkout:**
+
+   ```sh
+   uv sync
+   uv tool install --editable .
+   ```
+
+   `uv sync` sets up the project's local `.venv` (for development and tests).
+   `uv tool install --editable .` installs the global `harness` executable into
+   `uv`'s bin directory (`~/.local/bin` by default; check with
+   `uv tool dir --bin`). Keep this checkout in place because the editable
+   installation loads configuration, workflows, and skills from it.
+
+3. **Make sure the `uv` tool bin directory is on your shell `PATH`:**
+
+   ```sh
+   uv tool update-shell
+   ```
+
+   Alternatively, add `export PATH="$HOME/.local/bin:$PATH"` to your shell
+   profile (such as `~/.zshrc` or `~/.bashrc`). Then open a new shell (or run
+   `source ~/.zshrc`; in an already-open `zsh` session where `~/.local/bin` is
+   already on `PATH`, run `rehash` if zsh cached an earlier lookup).
+
+4. **Verify the installation and run a review:**
+
+   ```sh
+   which harness
+   harness doctor
+   cd /path/to/taranis-ai
+   harness info
+   harness review --provider codex
+   ```
+
+   If your shell still reports `harness: command not found`, confirm `dev-harness`
+   appears in `uv tool list` (otherwise re-run `uv tool install --editable .`
+   from this checkout) and verify that `uv tool dir --bin` is present in
+   `echo "$PATH"`.
 
 Use `--provider codex`, `--provider claude`, or `--provider agy` to override the
 provider for a run. For Antigravity, run `agy models` to list the exact model
@@ -133,8 +163,7 @@ IDs available to your account (for example `gemini-4-neon-medium`).
 
 Use `--repo /path/to/repo` from anywhere, or `--base origin/main` to override
 the base. Generic repositories default to `origin/main`. No changes are pushed
-or committed. The editable installation must retain this checkout because it
-loads configuration from it.
+or committed.
 
 ## Choose review agents
 
