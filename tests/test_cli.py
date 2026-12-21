@@ -329,11 +329,14 @@ sys.exit({provider_exit})
         git(remote, 'commit', '-am', 'Restore header')
         git(remote, 'update-ref', 'refs/pull/123/head', 'HEAD')
         discussion['head'] = git(remote, 'rev-parse', 'HEAD')
+        discussion['inline_comments'] = [{'id': 42, 'resolved': False, 'body': 'Does the caller handle the header?'}]
         follow_up_provider = '''
 import json, sys
 prompt = sys.stdin.read()
 assert '+Restored header' in prompt and 'updated their explanation' in prompt
 reply = {'summary': 'Rechecked the PR.', 'findings': []}
+if 'Unresolved root comment IDs' in prompt:
+    reply['thread_assessments'] = [{'comment_id': 42, 'status': 'unverified', 'evidence': 'The caller is unavailable.'}]
 if 'Check each numbered previous finding' in prompt:
     assert 'Preserve the expected header' in prompt and 'Update the reader' in prompt
     reply['assessments'] = [{'number': i, 'status': 'addressed', 'evidence': 'The header was restored.'} for i in (1, 2)]
@@ -344,6 +347,8 @@ print(json.dumps(reply))
         assert follow_up.exit_code == 0, follow_up.output
         child, = set(state.iterdir()) - {run_dir}
         assert (child / 'review.md').read_text().count('**Addressed**') == 2
+        assert '**Unverified** — The caller is unavailable.' in (child / 'review.md').read_text()
+        assert not (child / 'github-review.md').exists()
         assert json.loads((child / 'pr-discussion.json').read_text())['head'] == discussion['head']
         assert json.loads((run_dir / 'pr-discussion.json').read_text())['head'] == pr_head
         assert not (child / 'worktree').exists()
@@ -535,7 +540,14 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
         'url': 'https://github.com/example/project/pull/77',
         'head': pr_head,
         'linked_issues': [{'number': 412, 'title': 'Parent issue', 'body': 'Update a only.', 'url': 'https://github.com/example/project/issues/412'}],
-        'comments': [{'body': 'The c change was intentional.'}], 'reviews': [], 'inline_comments': [],
+        'comments': [{'body': 'The c change was intentional.'}], 'reviews': [],
+        'inline_comments': [
+            {'id': 51, 'resolved': False, 'body': 'a has the wrong value.'},
+            {'id': 52, 'resolved': False, 'body': 'a should be 2.'},
+            {'id': 53, 'resolved': False, 'body': 'Can we extract b?'},
+            {'id': 54, 'resolved': False, 'body': 'Change c too.'},
+            {'id': 55, 'resolved': False, 'body': 'a breaks the reader.'},
+        ],
     }
     monkeypatch.setattr(cli, 'fetch_pr_discussion', lambda r, pr: discussion)
     monkeypatch.setattr(cli, 'fetch_pr_diff_ranges', lambda r, pr, h: {'app.py': [(1, 3)]})
@@ -544,7 +556,14 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, 'fetch_issue_titles', lambda r: issue_titles)
 
     reviewer_reply = json.dumps({
-        'summary': 'Found four issues.',
+        'summary': 'Found four issues and one duplicate.',
+        'thread_assessments': [
+            {'comment_id': 51, 'status': 'still_open', 'current_finding': 1, 'evidence': 'a is still 10.'},
+            {'comment_id': 52, 'status': 'still_open', 'current_finding': 1, 'evidence': 'Same incorrect default.'},
+            {'comment_id': 53, 'status': 'still_open', 'current_finding': 2, 'evidence': 'Duplicate logic in b.'},
+            {'comment_id': 54, 'status': 'rejected', 'evidence': 'The caller requires this value of c.'},
+            {'comment_id': 55, 'status': 'still_open', 'current_finding': 5, 'evidence': 'The reader expects 2.'},
+        ],
         'findings': [
             {'category': 'correctness', 'path': 'app.py', 'line': 1, 'severity': 'high',
              'title': 'Wrong value for a', 'evidence': 'a is 10.', 'recommendation': 'Set a to 2.'},
@@ -554,6 +573,8 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
              'title': 'Style nitpick', 'evidence': 'Spacing.', 'recommendation': 'Ignore.'},
             {'category': 'compatibility', 'path': 'reader.py', 'line': 8, 'severity': 'medium',
              'title': 'Update the reader', 'evidence': 'It still expects 1.', 'recommendation': 'Accept 2.'},
+            {'category': 'compatibility', 'path': 'app.py', 'line': 1, 'severity': 'high',
+             'title': 'Wrong reader default', 'evidence': 'a is 10.', 'recommendation': 'Use 2.'},
         ],
     })
     triage_reply = json.dumps({
@@ -563,6 +584,7 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
             {'finding_number': 2, 'disposition': 'follow_up_issue', 'reason': 'Pre-existing cleanup.', 'issue_index': 1},
             {'finding_number': 3, 'disposition': 'drop', 'reason': 'Pure nitpick.'},
             {'finding_number': 4, 'disposition': 'fix_now', 'reason': 'Affects the reader.'},
+            {'finding_number': 5, 'disposition': 'drop', 'duplicate_of': 1, 'reason': 'Same default.'},
         ],
         'out_of_scope_changes': [
             {'path': 'app.py', 'description': 'Modified c outside #412.', 'recommendation': 'Revert c from this PR.'},
@@ -582,12 +604,20 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
         role = skill_role(kwargs['input'])
         calls.append(role)
         if role == 'scope-triage':
+            assert '"thread_ids": [51, 52]' in kwargs['input']
             assert 'Parent issue' in kwargs['input']
             assert 'The c change was intentional.' in kwargs['input']
             assert 'Handle offline edits' in kwargs['input'] and 'Retire the old workflow' in kwargs['input']
             if fail_triage['fail']:
                 return subprocess.CompletedProcess(args, 1, stdout='', stderr='triage timeout')
             return subprocess.CompletedProcess(args, 0, stdout=triage_reply, stderr='')
+        if role == 'fixer':
+            assert 'Refactor b helper' not in kwargs['input']
+            assert 'Wrong reader default' not in kwargs['input']
+            reply = {'summary': 'Fixed the defaults.', 'fixes': [
+                {'finding_number': n, 'status': 'fixed', 'explanation': 'Updated the default.'} for n in (1, 4)
+            ]}
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(reply), stderr='')
         assert 'Handle offline edits' not in kwargs['input']
         return subprocess.CompletedProcess(args, 0, stdout=reviewer_reply, stderr='')
 
@@ -611,6 +641,9 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
     for path in run_dir.glob('*.md'):
         assert path.read_text().startswith('# PR #77\n\n'), path.name
     assert '# Scope & Triage' in report
+    assert '# GitHub review threads (5)' in report
+    assert report.count('Finding #1 · `fix_now`') == 2
+    assert '**Rejected** — The caller requires this value of c.' in report
     assert '# Follow-up issues' in report
     assert 'Style nitpick' not in report and '# ACCEPT' not in report
     assert 'Pure nitpick.' in (run_dir / 'scope-triage.md').read_text()
@@ -630,7 +663,12 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
     fixed = runner.invoke(cli.app, ['fix', run_dir.name])
     assert fixed.exit_code == 0, fixed.output
     (fix_report,) = (run_dir / 'fixes').glob('*/fixer.md')
-    assert fix_report.read_text().startswith('# PR #77\n\n')
+    text = fix_report.read_text()
+    assert text.startswith('# PR #77\n\n')
+    assert text.count('Fixer outcome · **Fixed**') == 3
+    assert '#5 duplicates #1 · `fix_now`' in text
+    assert 'Pre-existing cleanup.\n  - Fixer outcome · **Not assigned**' in text
+    assert '#discussion_r54' in text
 
     # A failed public comment can be retried after creating the issue and pending review.
     posted = []
@@ -966,20 +1004,24 @@ def test_pr_rereview_scopes_to_posted_findings_and_post_review_commits(monkeypat
             'html_url': 'https://github.com/example/project/pull/42#pullrequestreview-1',
         }],
         'inline_comments': [{
-            'author': 'reviewer', 'body': 'Handle edge case here.', 'path': 'initial.py', 'line': 1,
+            'id': 1, 'author': 'reviewer', 'body': 'Handle edge case here.', 'path': 'initial.py', 'line': 1,
             'commit_id': first_pr_commit, 'original_commit_id': first_pr_commit,
             'created_at': '2026-12-17T01:00:00Z', 'resolved': False, 'outdated': False,
             'html_url': 'https://github.com/example/project/pull/42#discussion_r1',
-        }],
+        }, {'id': 2, 'in_reply_to_id': 1, 'body': 'Fixed in latest commit.'},
+            {'id': 3, 'resolved': True, 'body': 'Already resolved.'},
+            {'id': 4, 'resolved': False, 'outdated': True, 'body': 'Check the old caller.'}],
     }
     captured_prompts = []
+    checks = [{'comment_id': 1, 'status': 'addressed', 'evidence': 'fix.py now handles this input.'}]
     real_run = subprocess.run
 
     def fake_run(args, **kwargs):
         if args[0] != 'codex':
             return real_run(args, **kwargs)
         captured_prompts.append(kwargs['input'])
-        return subprocess.CompletedProcess(args, 0, stdout=json.dumps({'summary': 'Verified.', 'findings': []}), stderr='')
+        reply = {'summary': 'Verified.', 'findings': [], 'thread_assessments': checks}
+        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(reply), stderr='')
 
     (harness_root / 'workflows/review.yaml').write_text('agents: [reviewer]\n')
     monkeypatch.setattr(cli, 'ROOT', harness_root)
@@ -991,12 +1033,26 @@ def test_pr_rereview_scopes_to_posted_findings_and_post_review_commits(monkeypat
 
     runner = CliRunner()
     bounded = runner.invoke(cli.app, ['review', '--repo', str(repo), '--pr', '42', '--no-triage'])
-    assert bounded.exit_code == 0, bounded.output
+    assert bounded.exit_code == 1, bounded.output
+    (run_dir,) = cli.STATE.iterdir()
+    assert f'harness resume {run_dir.name}' in bounded.output
+    assert '# ACCEPT' not in (run_dir / 'review.md').read_text()
+    assert not (run_dir / 'github-review.md').exists()
     assert 'Existing PR review findings detected: running bounded re-review' in bounded.output
     assert len(captured_prompts) == 1
+    assert 'Unresolved root comment IDs (JSON): [1, 4]' in captured_prompts[0]
     assert 'Do NOT re-audit unchanged parts of the PR' in captured_prompts[0]
     assert '+addressed_fix = 2' in captured_prompts[0]
     assert '+initial_change = 1' not in captured_prompts[0]
+
+    checks.append({'comment_id': 4, 'status': 'deferred', 'evidence': 'Caller cleanup can ship separately.'})
+    resumed = runner.invoke(cli.app, ['resume', run_dir.name])
+    assert resumed.exit_code == 0, resumed.output
+    report = (run_dir / 'review.md').read_text()
+    assert '# ACCEPT' in report and '# GitHub review threads (2)' in report
+    assert '[Thread 4](https://github.com/example/project/pull/42#discussion_r4)' in report
+    assert '**Deferred** — Caller cleanup can ship separately.' in report
+    assert 'Caller cleanup' not in (run_dir / 'github-review.md').read_text()
 
     captured_prompts.clear()
     full_run = runner.invoke(cli.app, ['review', '--repo', str(repo), '--pr', '42', '--no-triage', '--full'])
@@ -1004,6 +1060,7 @@ def test_pr_rereview_scopes_to_posted_findings_and_post_review_commits(monkeypat
     assert 'running bounded re-review' not in full_run.output
     assert len(captured_prompts) == 1
     assert 'Do NOT re-audit unchanged parts of the PR' not in captured_prompts[0]
+    assert 'Unresolved root comment IDs (JSON): [1, 4]' in captured_prompts[0]
     assert '+initial_change = 1' in captured_prompts[0]
     assert '+addressed_fix = 2' in captured_prompts[0]
 

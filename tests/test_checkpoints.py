@@ -172,6 +172,31 @@ def test_follow_up_distinguishes_new_still_open_and_unverified_findings():
     assert 'ACCEPT' in render_github_review([result], github_blob_url='')
 
 
+def test_pr_threads_and_previous_findings_require_separate_complete_assessments():
+    response = {
+        'summary': 'Rechecked the PR.', 'findings': [],
+        'assessments': [{'number': 1, 'status': 'addressed', 'evidence': 'The count starts at zero.'}],
+        'thread_assessments': [
+            {'comment_id': 9, 'status': 'unverified', 'evidence': 'Deployment version unknown.'},
+            {'comment_id': 8, 'status': 'accepted', 'evidence': 'The caller deliberately rounds down.'},
+        ],
+    }
+    review = parse_review(json.dumps(response), 1, [8, 9])
+    assert review is not None
+    result = ReviewerResult(role='reviewer', provider_label='codex', ok=True, report='', review=review)
+    assert '# ACCEPT' not in render_combined_report([result])
+    assert render_github_review([result], github_blob_url='') is None
+    assert parse_review(json.dumps(response), 2, [8, 9]) is None
+    assert parse_review(json.dumps(response), 1, [8, 10]) is None
+    check = response['thread_assessments'][0]
+    check['comment_id'] = 8
+    assert parse_review(json.dumps(response), 1, [8, 9]) is None
+    check.update(comment_id=9, evidence='   ')
+    assert parse_review(json.dumps(response), 1, [8, 9]) is None
+    check.update(status='still_open', evidence='Count is stale.', current_finding=1)
+    assert parse_review(json.dumps(response), 1, [8, 9]) is None
+
+
 def test_triage_validation_and_outstanding_findings_filtering():
     f1 = Finding.model_validate_json(json.dumps({
         'category': 'correctness', 'path': 'a.py', 'line': 1, 'severity': 'high',
@@ -204,6 +229,9 @@ def test_triage_validation_and_outstanding_findings_filtering():
     })
     triage = parse_triage(valid, 3)
     assert triage is not None
+    self_reference = json.loads(valid)
+    self_reference['decisions'][2]['duplicate_of'] = 3
+    assert parse_triage(json.dumps(self_reference), 3) is None
     triage_result = TriageResult(role='scope-triage', provider_label='codex', ok=True, report='', triage=triage)
     run = ReviewRun(repo='.', base='main', pr=None, provider='')
     assert outstanding_findings(run, {'reviewer': result}, triage_result) == {'reviewer': [f1]}

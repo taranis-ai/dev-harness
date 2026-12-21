@@ -144,6 +144,9 @@ def fetch_pr_discussion(repository, pr):
     comments = github_pages(f'{endpoint}/issues/{pr}/comments?per_page=100')
     reviews = github_pages(f'{endpoint}/pulls/{pr}/reviews?per_page=100')
     inline = github_pages(f'{endpoint}/pulls/{pr}/comments?per_page=100')
+    roots = {item['node_id'] for page in inline for item in page if not item.get('in_reply_to_id')}
+    if roots != thread_status.keys():
+        raise ValueError('GitHub review threads and inline comments disagree. Retry the review.')
     linked_issues = [
         {
             'number': issue['number'],
@@ -172,3 +175,10 @@ def fetch_pr_discussion(repository, pr):
             for page in inline for item in page
         ],
     }
+
+
+def unresolved_thread_ids(discussion: dict) -> list[int]:
+    return [
+        comment['id'] for comment in discussion.get('inline_comments', [])
+        if not comment.get('in_reply_to_id') and comment.get('resolved') is False
+    ]

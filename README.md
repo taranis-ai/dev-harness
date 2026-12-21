@@ -226,6 +226,18 @@ and outdated status and is saved alongside the reports as `pr-discussion.json`.
 Reviewers check earlier feedback against the current code. The run stops if
 the discussion cannot be loaded or the fetched PR head has changed.
 
+The general reviewer must explain every unresolved inline thread, including
+outdated threads and duplicate reports. Replies provide context. Each entry
+in `review.md` links to the original thread and records whether the change
+already addresses it, the reviewer accepts a tradeoff, rejects the concern,
+defers work, requests a fix, or could not verify the outcome. Missing or
+duplicate assessments make the run incomplete. Use `harness resume <run-id>`
+to retry. Unverified threads prevent **ACCEPT**.
+
+This applies to full reviews, follow-ups and runs with `--no-triage`.
+Only actionable findings enter the fix list. The thread assessments stay
+in local reports. The harness leaves GitHub thread status unchanged.
+
 ## Resume a review or follow up after fixes
 
 Each review prints a run ID before starting the providers. If a reviewer fails
@@ -478,6 +490,12 @@ and exports `fix.patch` plus `fixer.md` under `<run-dir>/fixes/`. Nothing is
 pushed automatically; apply the patch locally with `git apply`, or pass
 `--branch` to commit the fix onto a new local branch (for example, as a
 sub-branch targeting a colleague's PR branch).
+
+For PRs, `fixer.md` includes the thread assessments from the saved review,
+triage decisions and fixer outcomes. Several threads can share one fix.
+The report distinguishes a fix in the patch from work left unassigned.
+Use `harness review --follow-up <run-id>` to check the latest pushed
+changes and any threads posted since the original review.
 
 ## Next steps
 

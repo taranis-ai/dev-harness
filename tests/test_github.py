@@ -65,6 +65,11 @@ def test_fetch_pr_discussion_preserves_paginated_replies_and_thread_status(monke
     assert reply_comment['in_reply_to_id'] == root_comment['id']
     assert reply_comment['body'] == 'Updated the caller to match.'
 
+    # A new thread can appear between the GraphQL and REST requests.
+    responses['repos/example/project/pulls/123/comments?per_page=100'].append([{'node_id': 'new', 'id': 44}])
+    with pytest.raises(ValueError, match='review threads'):
+        fetch_pr_discussion('example/project', 123)
+
 
 def test_inline_ranges_use_reviewed_head_and_right_side_of_each_hunk(monkeypatch):
     file = {'filename': 'new name.txt', 'status': 'renamed', 'blob_url': 'https://github.com/o/r/blob/abc/new%20name.txt',
