@@ -223,8 +223,9 @@ worktree path already exists, setup stops with an error. The harness removes its
 worktree when the run exits and keeps the reports. If Git refuses cleanup, the
 harness prints the path so you can inspect it.
 
-Every PR reviewer receives the description, conversation, review submissions,
-and inline comments and replies. The discussion includes each thread's resolved
+Every PR reviewer receives the description, conversation, submitted reviews,
+and inline comments and replies. Pending reviews and their draft comments stay
+out of the discussion. The discussion includes each thread's resolved
 and outdated status and is saved alongside the reports as `pr-discussion.json`.
 Reviewers check earlier feedback against the current code. The run stops if
 the discussion cannot be loaded or the fetched PR head has changed.

@@ -15,7 +15,7 @@ query($owner: String!, $name: String!, $pr: Int!, $endCursor: String) {
         nodes { number title body url }
       }
       reviewThreads(first: 100, after: $endCursor) {
-        nodes { isResolved isOutdated comments(first: 1) { nodes { id } } }
+        nodes { isResolved isOutdated comments(first: 1) { nodes { id state } } }
         pageInfo { hasNextPage endCursor }
       }
     }
@@ -139,7 +139,8 @@ def fetch_pr_discussion(repository, pr):
     for page in pull_requests:
         for thread in page['reviewThreads']['nodes']:
             root = thread['comments']['nodes']
-            if root:
+            # GraphQL includes the viewer's pending threads. REST only lists submitted comments.
+            if root and root[0]['state'] != 'PENDING':
                 thread_status[root[0]['id']] = {'resolved': thread['isResolved'], 'outdated': thread['isOutdated']}
 
     endpoint = f'repos/{repository}'

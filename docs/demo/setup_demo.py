@@ -210,7 +210,7 @@ if endpoint == "graphql":
                         "reviewThreads": {{
                             "nodes": [
                                 {{"isResolved": False, "isOutdated": "line" not in comment,
-                                 "comments": {{"nodes": [{{"id": comment["node_id"]}}]}}}}
+                                 "comments": {{"nodes": [{{"id": comment["node_id"], "state": "SUBMITTED"}}]}}}}
                                 for comment in comments
                             ],
                             "pageInfo": {{"hasNextPage": False, "endCursor": None}},

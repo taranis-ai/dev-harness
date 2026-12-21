@@ -27,6 +27,7 @@ def test_issue_lookup_includes_all_open_pages_and_recently_closed(monkeypatch):
 def test_fetch_pr_discussion_preserves_paginated_replies_and_thread_status(monkeypatch):
     root = {'node_id': 'root', 'id': 42, 'path': 'story.py', 'original_line': 57, 'body': 'Check the lock order.'}
     reply = {'node_id': 'reply', 'id': 43, 'in_reply_to_id': 42, 'body': 'Updated the caller to match.'}
+    draft = {'id': 'draft', 'state': 'PENDING'}
     pull = {
         'headRefOid': 'abc123', 'title': 'Lock story rows', 'body': 'The reason for the change.',
         'url': 'https://github.com/example/project/pull/123',
@@ -34,7 +35,8 @@ def test_fetch_pr_discussion_preserves_paginated_replies_and_thread_status(monke
             {'number': 412, 'title': 'Prevent story deadlocks', 'body': 'Lock rows in consistent order.', 'url': 'https://github.com/example/project/issues/412'},
         ]},
         'reviewThreads': {'nodes': [
-            {'isResolved': True, 'isOutdated': True, 'comments': {'nodes': [{'id': 'root'}]}},
+            {'isResolved': True, 'isOutdated': True, 'comments': {'nodes': [{'id': 'root', 'state': 'SUBMITTED'}]}},
+            {'isResolved': False, 'isOutdated': False, 'comments': {'nodes': [draft]}},
         ]},
     }
     responses = {
@@ -65,7 +67,11 @@ def test_fetch_pr_discussion_preserves_paginated_replies_and_thread_status(monke
     assert reply_comment['in_reply_to_id'] == root_comment['id']
     assert reply_comment['body'] == 'Updated the caller to match.'
 
-    # A new thread can appear between the GraphQL and REST requests.
+    # A submitted thread missing from either response still makes the discussion incomplete.
+    draft['state'] = 'SUBMITTED'
+    with pytest.raises(ValueError, match='review threads'):
+        fetch_pr_discussion('example/project', 123)
+    draft['state'] = 'PENDING'
     responses['repos/example/project/pulls/123/comments?per_page=100'].append([{'node_id': 'new', 'id': 44}])
     with pytest.raises(ValueError, match='review threads'):
         fetch_pr_discussion('example/project', 123)
