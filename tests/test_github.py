@@ -5,7 +5,7 @@ import pytest
 
 from harness.github import (
     create_github_issue, create_pending_review, create_pr_comment, fetch_issue_titles,
-    fetch_pr_diff_ranges, fetch_pr_discussion, link_sub_issue,
+    fetch_pr_diff_ranges, fetch_pr_discussion, link_sub_issue, review_feedback,
 )
 
 
@@ -69,6 +69,39 @@ def test_fetch_pr_discussion_preserves_paginated_replies_and_thread_status(monke
     responses['repos/example/project/pulls/123/comments?per_page=100'].append([{'node_id': 'new', 'id': 44}])
     with pytest.raises(ValueError, match='review threads'):
         fetch_pr_discussion('example/project', 123)
+
+
+def test_review_feedback_tracks_summary_findings_separately_from_inline_references():
+    body = """#### Architecture Findings
+<details><summary>Two findings</summary>
+<!-- actionable-architecture-row:start -->
+<!-- severity:minor -->
+<div>Keep the user&apos;s draft.</div>
+<!-- actionable-architecture-row:end -->
+<!-- actionable-architecture-row:start -->
+<div>Show the error.</div>
+<!-- actionable-architecture-row:end -->
+</details>
+#### Inline Comments
+<li><a href="/files">See the separate thread</a><!-- actionable-inline:abc --></li>
+<li><div><strong>Retry failed cleanup.</strong></div><!-- cr-comment:v1:abc123 --></li>
+<summary> Review info</summary>
+- **Branch**: main"""
+    feedback = review_feedback({'reviews': [
+        {'id': 12, 'state': 'CHANGES_REQUESTED', 'body': body},
+        {'id': 13, 'state': 'COMMENTED', 'body': '1. Fix the label.\n2. Restore focus.'},
+        {'id': 14, 'state': 'PENDING', 'body': 'Draft'},
+        {'id': 15, 'state': 'DISMISSED', 'body': 'Withdrawn'},
+        {'id': 16, 'state': 'APPROVED', 'body': ' '},
+        {'id': 17, 'state': 'COMMENTED', 'body': 'Check the timeout.\r\n\r\nKeep the draft.'},
+        {'id': 18, 'state': 'COMMENTED', 'body': '<!-- actionable-findings-layout:v1 -->\n## Review comments\n#### Inline Comments\n- See thread 1.'},
+    ]})
+    assert feedback.thread_ids == []
+    assert feedback.summary_items == {
+        '12:1': "Keep the user's draft.", '12:2': 'Show the error.', '12:3': 'Retry failed cleanup.',
+        '13:1': '1. Fix the label.', '13:2': '2. Restore focus.',
+        '17:1': 'Check the timeout.', '17:2': 'Keep the draft.',
+    }
 
 
 def test_inline_ranges_use_reviewed_head_and_right_side_of_each_hunk(monkeypatch):

@@ -171,13 +171,14 @@ or committed.
 
 **The best code is no code.** All seven skills follow
 [The Grug Brained Developer](https://grugbrain.dev/) in treating complexity
-as a cost. Ask what breaks if we ship today. If the workflow works, **ACCEPT**
-and stop. An empty patch and zero new tickets are good outcomes.
+as a cost. Ask what breaks if we ship today. An empty patch and zero new
+tickets are good outcomes when the review finds nothing to fix.
 
-Assume analysts act in good faith. Report only a realistic critical failure
-or material harm to an analyst. For a real bug, try removing the cause or
-reusing an existing path before adding logic. If a CSV export silently drops
-records after the first 100, removing the limit may be the whole fix.
+Assume analysts act in good faith. For newly discovered issues, report only
+a realistic critical failure or material harm to an analyst. For a real bug,
+try removing the cause or reusing an existing path before adding logic.
+If a CSV export silently drops records after the first 100, removing the
+limit may be the whole fix.
 
 By default, `harness review` runs `reviewer` and `security` in parallel, then
 runs `scope-triage` to check scope, drop noise and duplicates, and separate
@@ -228,17 +229,23 @@ and outdated status and is saved alongside the reports as `pr-discussion.json`.
 Reviewers check earlier feedback against the current code. The run stops if
 the discussion cannot be loaded or the fetched PR head has changed.
 
-The general reviewer must explain every unresolved inline thread, including
-outdated threads and duplicate reports. Replies provide context. Each entry
-in `review.md` links to the original thread and records whether the change
-already addresses it, the reviewer accepts a tradeoff, rejects the concern,
-defers work, requests a fix, or could not verify the outcome. Missing or
-duplicate assessments make the run incomplete. Use `harness resume <run-id>`
-to retry. Unverified threads prevent **ACCEPT**.
+The general reviewer checks every unresolved inline thread, including
+outdated threads, and each finding in submitted review summaries. Replies
+provide context. The harness tracks CodeRabbit architecture findings and
+additional comments individually. For other summaries it uses top-level
+Markdown list items or plain-text paragraphs. Each assessment in `review.md`
+links to the original review or thread and explains the decision. Missing or duplicate
+assessments make the run incomplete. Use `harness resume <run-id>` to retry.
+Unverified feedback prevents **ACCEPT**.
 
-This applies to full reviews, follow-ups and runs with `--no-triage`.
-Only actionable findings enter the fix list. The thread assessments stay
-in local reports. The harness leaves GitHub thread status unchanged.
+Valid requests within the PR scope default to `fix_now`, even for minor
+defects and documented repository conventions. Duplicate requests can share
+one fix. To drop an open request, triage must explain why it is invalid,
+already addressed, an accepted tradeoff or outside the PR scope. The reviewer
+also checks feedback on follow-ups, full reviews and runs with `--no-triage`.
+
+`harness review` records decisions locally and leaves GitHub threads unchanged.
+Run `harness fix <run-id>` to generate a patch from the saved findings.
 
 ## Resume a review or follow up after fixes
 
@@ -493,8 +500,8 @@ pushed automatically; apply the patch locally with `git apply`, or pass
 `--branch` to commit the fix onto a new local branch (for example, as a
 sub-branch targeting a colleague's PR branch).
 
-For PRs, `fixer.md` includes the thread assessments from the saved review,
-triage decisions and fixer outcomes. Several threads can share one fix.
+For PRs, `fixer.md` includes the thread and summary assessments from the
+saved review, triage decisions and fixer outcomes.
 The report distinguishes a fix in the patch from work left unassigned.
 Use `harness review --follow-up <run-id>` to check the latest pushed
 changes and any threads posted since the original review.

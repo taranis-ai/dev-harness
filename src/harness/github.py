@@ -1,6 +1,8 @@
 import json
 import re
 import subprocess
+from html import unescape
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 
@@ -177,8 +179,40 @@ def fetch_pr_discussion(repository, pr):
     }
 
 
-def unresolved_thread_ids(discussion: dict) -> list[int]:
-    return [
+class ReviewFeedback(NamedTuple):
+    thread_ids: list[int]
+    summary_items: dict[str, str]
+
+
+def summary_items(body: str) -> list[str]:
+    # CodeRabbit mixes summary-only comments with links to real threads under the same heading.
+    # The end markers identify individual requests and exclude the trailing run metadata.
+    blocks = re.split(r'<!-- (?:actionable-architecture-row:end|cr-comment:v1:[\w-]+) -->', body)[:-1]
+    if blocks or '<!-- coderabbit-ai-generated:v1 -->' in body or '<!-- actionable-findings-layout:v1 -->' in body:
+        items = []
+        for block in blocks:
+            row = block.rsplit('<!-- actionable-architecture-row:start -->', 1)[-1]
+            row = row.rsplit('<li><div>', 1)[-1]
+            items.append(unescape(re.sub(r'<[^>]+>', ' ', row)).strip())
+        return items
+    # Keep an introductory paragraph with the first request in a Markdown list.
+    bullets = [match.start() for match in re.finditer(r'^(?:[-*+]|\d+[.)])[ \t]+', body, re.M)]
+    if bullets:
+        starts = [0, *bullets[1:], len(body)]
+        return [body[start:end].strip() for start, end in zip(starts, starts[1:])]
+    return [part.strip() for part in re.split(r'\r?\n[ \t]*\r?\n', body) if part.strip()]
+
+
+def review_feedback(discussion: dict) -> ReviewFeedback | None:
+    thread_ids = [
         comment['id'] for comment in discussion.get('inline_comments', [])
         if not comment.get('in_reply_to_id') and comment.get('resolved') is False
     ]
+    summaries = {}
+    for review in discussion.get('reviews', []):
+        body = (review.get('body') or '').strip()
+        if not body or review['state'] in ('PENDING', 'DISMISSED'):
+            continue
+        for index, item in enumerate(summary_items(body), 1):
+            summaries[f"{review['id']}:{index}"] = item
+    return ReviewFeedback(thread_ids, summaries) if thread_ids or summaries else None

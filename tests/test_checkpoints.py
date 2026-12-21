@@ -6,7 +6,9 @@ from typer.testing import CliRunner
 
 from harness import cli
 from harness.checkpoints import ReviewRun, outstanding_findings
+from harness.github import ReviewFeedback
 from harness.reports import (
+    ConsolidatedFinding,
     Finding,
     ReviewerResult,
     ReviewOutput,
@@ -18,6 +20,7 @@ from harness.reports import (
     render_combined_report,
     render_follow_up,
     render_github_review,
+    retain_review_feedback,
 )
 
 
@@ -181,20 +184,36 @@ def test_pr_threads_and_previous_findings_require_separate_complete_assessments(
             {'comment_id': 8, 'status': 'accepted', 'evidence': 'The caller deliberately rounds down.'},
         ],
     }
-    review = parse_review(json.dumps(response), 1, [8, 9])
+    feedback = ReviewFeedback([8, 9], {})
+    review = parse_review(json.dumps(response), 1, feedback)
     assert review is not None
     result = ReviewerResult(role='reviewer', provider_label='codex', ok=True, report='', review=review)
     assert '# ACCEPT' not in render_combined_report([result])
     assert render_github_review([result], github_blob_url='') is None
-    assert parse_review(json.dumps(response), 2, [8, 9]) is None
-    assert parse_review(json.dumps(response), 1, [8, 10]) is None
+    assert parse_review(json.dumps(response), 2, feedback) is None
+    assert parse_review(json.dumps(response), 1, ReviewFeedback([8, 10], {})) is None
     check = response['thread_assessments'][0]
     check['comment_id'] = 8
-    assert parse_review(json.dumps(response), 1, [8, 9]) is None
+    assert parse_review(json.dumps(response), 1, feedback) is None
     check.update(comment_id=9, evidence='   ')
-    assert parse_review(json.dumps(response), 1, [8, 9]) is None
+    assert parse_review(json.dumps(response), 1, feedback) is None
     check.update(status='still_open', evidence='Count is stale.', current_finding=1)
-    assert parse_review(json.dumps(response), 1, [8, 9]) is None
+    assert parse_review(json.dumps(response), 1, feedback) is None
+
+
+def test_summary_only_review_requires_each_item_once_and_unverified_prevents_acceptance():
+    feedback = ReviewFeedback([], {'9:1': 'Check the count.', '9:2': 'Check the caller.'})
+    first = {'summary_id': '9:1', 'status': 'addressed', 'evidence': 'The count starts at zero.'}
+    response = {'summary': 'Rechecked.', 'findings': [], 'summary_assessments': [first]}
+    assert parse_review(json.dumps(response), feedback=feedback) is None
+    response['summary_assessments'].append(first)
+    assert parse_review(json.dumps(response), feedback=feedback) is None
+    response['summary_assessments'][1] = {'summary_id': '9:2', 'status': 'unverified', 'evidence': 'Caller unavailable.'}
+    review = parse_review(json.dumps(response), feedback=feedback)
+    assert review is not None
+    result = ReviewerResult(role='reviewer', provider_label='codex', ok=True, report='', review=review)
+    assert '# ACCEPT' not in render_combined_report([result], feedback=feedback)
+    assert render_github_review([result], github_blob_url='') is None
 
 
 def test_triage_validation_and_outstanding_findings_filtering():
@@ -242,6 +261,26 @@ def test_triage_validation_and_outstanding_findings_filtering():
     assert '# ACCEPT' in render_combined_report([result], triage=triage_result)
     triage_result.ok = False
     assert '# ACCEPT' not in render_combined_report([result], triage=triage_result)
+
+
+def test_review_feedback_keeps_the_original_of_a_duplicate_and_respects_explicit_exclusions():
+    finding = Finding(category='maintainability', path='a.py', line=1, severity=Severity.LOW,
+                      title='Unexplained keyword-only argument', evidence='Project convention.', recommendation='Remove the marker.')
+    items = [
+        ConsolidatedFinding(finding, ('security',), False),
+        ConsolidatedFinding(finding, ('reviewer',), True, thread_ids=(55,)),
+        ConsolidatedFinding(finding, ('reviewer',), True, summary_ids=('66:1',)),
+    ]
+    triage = parse_triage(json.dumps({
+        'scope_summary': 'One existing issue.',
+        'decisions': [
+            {'finding_number': 1, 'disposition': 'drop', 'reason': 'No runtime impact.'},
+            {'finding_number': 2, 'disposition': 'drop', 'duplicate_of': 1, 'reason': 'Same function.'},
+            {'finding_number': 3, 'disposition': 'drop', 'exclusion': 'out_of_scope', 'reason': 'Unchanged legacy caller.'},
+        ],
+    }), len(items))
+    retain_review_feedback(triage, items)
+    assert [decision.disposition for decision in triage.decisions] == ['fix_now', 'drop', 'drop']
 
 
 def test_only_checked_and_untracked_follow_ups_become_drafts():

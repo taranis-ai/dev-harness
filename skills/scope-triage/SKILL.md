@@ -11,11 +11,15 @@ proposed solution. A real bug may need one deletion.
 
 - `drop` out-of-scope or pre-existing issues in untouched code, preferences,
   speculative edge cases, duplicate or resolved concerns, and accepted
-  tradeoffs. Never turn optional cleanup or out-of-scope observations into a
-  ticket.
-- `fix_now` only for a demonstrated critical failure or material user impact
-  **introduced by this diff** or preventing the stated goal. Cite existing
-  issues even when the blocker must be fixed here.
+  tradeoffs. For open review requests, identify the duplicate or explain
+  why the request is invalid, already addressed, an explicit tradeoff or
+  outside the PR scope. Never turn optional cleanup into a ticket.
+- `fix_now` for valid, unresolved requests from inline threads and review
+  summaries within the PR scope, including minor defects and documented
+  project rules. For independently discovered findings, require a demonstrated
+  critical failure or material user impact **introduced by this diff** or
+  preventing the stated goal. Cite existing issues even when the change
+  must be fixed here.
 - `follow_up_issue` leave empty by default. Only draft one for a severe,
   distinct, untracked bug (such as data loss or security exposure) discovered
   during the review that cannot be fixed here.

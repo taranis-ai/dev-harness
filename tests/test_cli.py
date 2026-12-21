@@ -540,7 +540,8 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
         'url': 'https://github.com/example/project/pull/77',
         'head': pr_head,
         'linked_issues': [{'number': 412, 'title': 'Parent issue', 'body': 'Update a only.', 'url': 'https://github.com/example/project/issues/412'}],
-        'comments': [{'body': 'The c change was intentional.'}], 'reviews': [],
+        'comments': [{'body': 'The c change was intentional.'}],
+        'reviews': [{'id': 51, 'state': 'COMMENTED', 'body': '- Fix the default.\n- Update the reader.'}],
         'inline_comments': [
             {'id': 51, 'resolved': False, 'body': 'a has the wrong value.'},
             {'id': 52, 'resolved': False, 'body': 'a should be 2.'},
@@ -557,6 +558,10 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
 
     reviewer_reply = json.dumps({
         'summary': 'Found four issues and one duplicate.',
+        'summary_assessments': [
+            {'summary_id': '51:1', 'status': 'still_open', 'current_finding': 1, 'evidence': 'Same default as thread 51.'},
+            {'summary_id': '51:2', 'status': 'still_open', 'current_finding': 4, 'evidence': 'The reader expects 1.'},
+        ],
         'thread_assessments': [
             {'comment_id': 51, 'status': 'still_open', 'current_finding': 1, 'evidence': 'a is still 10.'},
             {'comment_id': 52, 'status': 'still_open', 'current_finding': 1, 'evidence': 'Same incorrect default.'},
@@ -571,7 +576,7 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
              'title': 'Refactor b helper', 'evidence': 'b is duplicated.', 'recommendation': 'Extract helper.'},
             {'category': 'maintainability', 'path': 'app.py', 'line': 3, 'severity': 'low',
              'title': 'Style nitpick', 'evidence': 'Spacing.', 'recommendation': 'Ignore.'},
-            {'category': 'compatibility', 'path': 'reader.py', 'line': 8, 'severity': 'medium',
+            {'category': 'compatibility', 'path': 'reader.py', 'line': 8, 'severity': 'low',
              'title': 'Update the reader', 'evidence': 'It still expects 1.', 'recommendation': 'Accept 2.'},
             {'category': 'compatibility', 'path': 'app.py', 'line': 1, 'severity': 'high',
              'title': 'Wrong reader default', 'evidence': 'a is 10.', 'recommendation': 'Use 2.'},
@@ -583,7 +588,7 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
             {'finding_number': 1, 'disposition': 'fix_now', 'reason': 'Core requirement of #412.'},
             {'finding_number': 2, 'disposition': 'follow_up_issue', 'reason': 'Pre-existing cleanup.', 'issue_index': 1},
             {'finding_number': 3, 'disposition': 'drop', 'reason': 'Pure nitpick.'},
-            {'finding_number': 4, 'disposition': 'fix_now', 'reason': 'Affects the reader.'},
+            {'finding_number': 4, 'disposition': 'drop', 'reason': 'The effect on the reader is minor.'},
             {'finding_number': 5, 'disposition': 'drop', 'duplicate_of': 1, 'reason': 'Same default.'},
         ],
         'out_of_scope_changes': [
@@ -605,6 +610,7 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
         calls.append(role)
         if role == 'scope-triage':
             assert '"thread_ids": [51, 52]' in kwargs['input']
+            assert '"summary_ids": ["51:2"]' in kwargs['input']
             assert 'Parent issue' in kwargs['input']
             assert 'The c change was intentional.' in kwargs['input']
             assert 'Handle offline edits' in kwargs['input'] and 'Retire the old workflow' in kwargs['input']
@@ -612,6 +618,7 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
                 return subprocess.CompletedProcess(args, 1, stdout='', stderr='triage timeout')
             return subprocess.CompletedProcess(args, 0, stdout=triage_reply, stderr='')
         if role == 'fixer':
+            assert 'Update the reader' in kwargs['input']
             assert 'Refactor b helper' not in kwargs['input']
             assert 'Wrong reader default' not in kwargs['input']
             reply = {'summary': 'Fixed the defaults.', 'fixes': [
@@ -642,7 +649,9 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
         assert path.read_text().startswith('# PR #77\n\n'), path.name
     assert '# Scope & Triage' in report
     assert '# GitHub review threads (5)' in report
-    assert report.count('Finding #1 · `fix_now`') == 2
+    assert '# GitHub review summary items (2)' in report
+    assert report.count('Finding #1 · `fix_now`') == 3
+    assert 'Finding #4 · `fix_now`' in report
     assert '**Rejected** — The caller requires this value of c.' in report
     assert '# Follow-up issues' in report
     assert 'Style nitpick' not in report and '# ACCEPT' not in report
@@ -665,7 +674,8 @@ def test_scope_triage_resume_and_interactive_publish(monkeypatch, tmp_path):
     (fix_report,) = (run_dir / 'fixes').glob('*/fixer.md')
     text = fix_report.read_text()
     assert text.startswith('# PR #77\n\n')
-    assert text.count('Fixer outcome · **Fixed**') == 3
+    assert text.count('Fixer outcome · **Fixed**') == 5
+    assert '[Review 51, item 2](https://github.com/example/project/pull/77#pullrequestreview-51)' in text
     assert '#5 duplicates #1 · `fix_now`' in text
     assert 'Pre-existing cleanup.\n  - Fixer outcome · **Not assigned**' in text
     assert '#discussion_r54' in text
@@ -999,7 +1009,7 @@ def test_pr_rereview_scopes_to_posted_findings_and_post_review_commits(monkeypat
         'linked_issues': [],
         'comments': [],
         'reviews': [{
-            'author': 'reviewer', 'state': 'CHANGES_REQUESTED', 'body': 'Please fix initial.py',
+            'id': 1, 'author': 'reviewer', 'state': 'CHANGES_REQUESTED', 'body': 'Please fix initial.py',
             'commit_id': first_pr_commit, 'submitted_at': '2026-12-17T01:00:00Z',
             'html_url': 'https://github.com/example/project/pull/42#pullrequestreview-1',
         }],
@@ -1020,7 +1030,9 @@ def test_pr_rereview_scopes_to_posted_findings_and_post_review_commits(monkeypat
         if args[0] != 'codex':
             return real_run(args, **kwargs)
         captured_prompts.append(kwargs['input'])
-        reply = {'summary': 'Verified.', 'findings': [], 'thread_assessments': checks}
+        reply = {'summary': 'Verified.', 'findings': [], 'thread_assessments': checks, 'summary_assessments': [
+            {'summary_id': '1:1', 'status': 'addressed', 'evidence': 'The default was corrected.'},
+        ]}
         return subprocess.CompletedProcess(args, 0, stdout=json.dumps(reply), stderr='')
 
     (harness_root / 'workflows/review.yaml').write_text('agents: [reviewer]\n')
@@ -1041,17 +1053,19 @@ def test_pr_rereview_scopes_to_posted_findings_and_post_review_commits(monkeypat
     assert 'Existing PR review findings detected: running bounded re-review' in bounded.output
     assert len(captured_prompts) == 1
     assert 'Unresolved root comment IDs (JSON): [1, 4]' in captured_prompts[0]
+    assert '"1:1": "Please fix initial.py"' in captured_prompts[0]
     assert 'Do NOT re-audit unchanged parts of the PR' in captured_prompts[0]
     assert '+addressed_fix = 2' in captured_prompts[0]
     assert '+initial_change = 1' not in captured_prompts[0]
 
-    checks.append({'comment_id': 4, 'status': 'deferred', 'evidence': 'Caller cleanup can ship separately.'})
+    checks.append({'comment_id': 4, 'status': 'deferred', 'evidence': 'Caller cleanup is outside this PR.'})
     resumed = runner.invoke(cli.app, ['resume', run_dir.name])
     assert resumed.exit_code == 0, resumed.output
     report = (run_dir / 'review.md').read_text()
     assert '# ACCEPT' in report and '# GitHub review threads (2)' in report
     assert '[Thread 4](https://github.com/example/project/pull/42#discussion_r4)' in report
-    assert '**Deferred** — Caller cleanup can ship separately.' in report
+    assert '**Deferred** — Caller cleanup is outside this PR.' in report
+    assert '**Addressed** — The default was corrected.' in report
     assert 'Caller cleanup' not in (run_dir / 'github-review.md').read_text()
 
     captured_prompts.clear()
