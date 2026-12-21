@@ -2,19 +2,16 @@
 """Create a deterministic, self-contained demo environment for VHS recordings."""
 from __future__ import annotations
 
-import os
-import shutil
 import stat
 import subprocess
-import sys
+import tempfile
 from pathlib import Path
 
-DEMO_ROOT = Path('/tmp/dev-harness-demo')
+DEMO_ROOT = Path(tempfile.mkdtemp())
 REMOTE_DIR = DEMO_ROOT / 'remote'
 REPO_DIR = DEMO_ROOT / 'demo-app'
 BIN_DIR = DEMO_ROOT / 'bin'
 CONFIG_DIR = DEMO_ROOT / 'config'
-STATE_DIR = DEMO_ROOT / 'state'
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -27,10 +24,7 @@ def write_executable(path: Path, content: str) -> None:
 
 
 def main() -> None:
-    mode = sys.argv[1] if len(sys.argv) > 1 else 'pr'
-    if DEMO_ROOT.exists():
-        shutil.rmtree(DEMO_ROOT)
-    for directory in (REMOTE_DIR, BIN_DIR, CONFIG_DIR / 'dev-harness', STATE_DIR):
+    for directory in (REMOTE_DIR, BIN_DIR, CONFIG_DIR / 'dev-harness'):
         directory.mkdir(parents=True, exist_ok=True)
 
     # 1. Create a realistic sample repo with a clean security/correctness bug on PR #42.
@@ -68,8 +62,6 @@ def main() -> None:
     git(REPO_DIR, 'remote', 'set-url', 'origin', origin)
     git(REPO_DIR, 'config', f'url.{REMOTE_DIR.as_uri()}.insteadOf', origin)
     git(REPO_DIR, 'fetch', 'origin', 'main')
-    if mode == 'local':
-        git(REPO_DIR, 'checkout', '-b', 'feat/session-expiry', 'origin/feat/session-expiry')
 
     (DEMO_ROOT / 'pr_head.txt').write_text(pr_head, encoding='utf-8')
 
@@ -87,7 +79,7 @@ import sys
 import time
 from pathlib import Path
 
-time.sleep(0.6)
+time.sleep(1.6)
 prompt = sys.stdin.read()
 
 FINDING = {
@@ -96,7 +88,7 @@ FINDING = {
     "line": 7,
     "severity": "high",
     "title": "Expired sessions are still accepted",
-    "evidence": "is_session_valid() only checks `expires_at is not None` and never compares it against the current UTC time.",
+    "evidence": "A timestamp in the past still passes `expires_at is not None`.",
     "recommendation": "Return `expires_at is not None and expires_at > datetime.now(timezone.utc)`.",
 }
 
@@ -130,11 +122,11 @@ elif "# Decide what needs action" in prompt:
         }))
     else:
         print(json.dumps({
-            "scope_summary": "Change stays scoped to session expiry validation, with one blocking bug.",
+            "scope_summary": "Session expiry has one blocking bug.",
             "decisions": [{
                 "finding_number": 1,
                 "disposition": "fix_now",
-                "reason": "Expired tokens remain valid until the timestamp is compared to current UTC time.",
+                "reason": "Reject expired sessions before granting access.",
             }],
             "out_of_scope_changes": [],
             "follow_up_issues": [],
@@ -164,10 +156,18 @@ elif "Check each numbered previous finding" in prompt:
         }))
 else:
     fixed = "datetime.now(timezone.utc)" in Path("auth.py").read_text(encoding="utf-8")
-    print(json.dumps({
+    review = {
         "summary": "Reviewed session validation diff in auth.py.",
         "findings": [] if fixed else [FINDING],
-    }))
+    }
+    if "Unresolved root comment IDs" in prompt:
+        review["thread_assessments"] = [
+            {"comment_id": 101, "status": "still_open", "current_finding": 1,
+             "evidence": "auth.py:7 accepts past timestamps."},
+            {"comment_id": 102, "status": "addressed",
+             "evidence": "auth.py:4 rejects sessions without a user ID."},
+        ]
+    print(json.dumps(review))
 '''
     write_executable(BIN_DIR / 'agy', agy_stub)
 
@@ -179,6 +179,10 @@ from pathlib import Path
 
 args = sys.argv[1:]
 pr_head = Path("{DEMO_ROOT / 'pr_head.txt'}").read_text(encoding="utf-8").strip()
+comments = [
+    {{"node_id": "R101", "id": 101, "path": "auth.py", "line": 7, "body": "Reject expired sessions."}},
+    {{"node_id": "R102", "id": 102, "path": "auth.py", "original_line": 4, "body": "Reject missing user IDs."}},
+]
 
 if "--method" in args and "POST" in args:
     endpoint = args[args.index("POST") + 1]
@@ -203,7 +207,14 @@ if endpoint == "graphql":
                         "url": "https://github.com/example/demo-app/pull/42",
                         "headRefOid": pr_head,
                         "closingIssuesReferences": {{"nodes": []}},
-                        "reviewThreads": {{"nodes": [], "pageInfo": {{"hasNextPage": False, "endCursor": None}}}},
+                        "reviewThreads": {{
+                            "nodes": [
+                                {{"isResolved": False, "isOutdated": "line" not in comment,
+                                 "comments": {{"nodes": [{{"id": comment["node_id"]}}]}}}}
+                                for comment in comments
+                            ],
+                            "pageInfo": {{"hasNextPage": False, "endCursor": None}},
+                        }},
                     }}
                 }}
             }}
@@ -219,6 +230,8 @@ if endpoint == "graphql":
         }}]))
 elif endpoint.endswith("/pulls/42"):
     print(json.dumps([{{"head": {{"sha": pr_head}}}}]))
+elif "/pulls/42/comments" in endpoint:
+    print(json.dumps([comments]))
 elif "/pulls/42/files" in endpoint:
     print(json.dumps([[{{
         "filename": "auth.py",
@@ -230,6 +243,7 @@ else:
     print(json.dumps([]))
 '''
     write_executable(BIN_DIR / 'gh', gh_stub)
+    print(DEMO_ROOT)
 
 
 if __name__ == '__main__':

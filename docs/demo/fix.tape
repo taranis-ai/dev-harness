@@ -1,45 +1,36 @@
 Output docs/demo/fix-followup.gif
+Source docs/demo/setup.tape
 
-Set Shell "bash"
-Set FontSize 15
-Set Width 1120
-Set Height 680
-Set Padding 18
-Set TypingSpeed 55ms
-Set Theme "Catppuccin Mocha"
+Type@1ms "git switch feat/session-expiry && harness review --base main >/dev/null"
+Enter
+Wait /demo-app \$/
+Type@1ms "RUN_ID=$(basename $RUNS/*)"
+Enter
+Ctrl+L
 
-Hide
-Type "python3 docs/demo/setup_demo.py local"
+Type@1ms "head -n 13 $RUNS/$RUN_ID/review.md | python -m rich.markdown -y -"
 Enter
-Sleep 1s
-Type "export PATH=/tmp/dev-harness-demo/bin:$PWD/.venv/bin:$PATH"
-Enter
-Type "export XDG_CONFIG_HOME=/tmp/dev-harness-demo/config XDG_STATE_HOME=/tmp/dev-harness-demo/state DEV_HARNESS_NO_NOTIFY=1"
-Enter
-Type "cd /tmp/dev-harness-demo/demo-app && export PS1='$ '"
-Enter
-Type "harness review --base main >/dev/null"
-Enter
-Sleep 3s
-Type "RUN_ID=$(basename $(ls -d $XDG_STATE_HOME/dev-harness/*))"
-Enter
-Type "clear"
-Enter
-Sleep 500ms
+Wait /demo-app \$/
 Show
-
+Sleep 2s
 Type "harness fix $RUN_ID"
 Enter
-Sleep 5.5s
+Wait /demo-app \$/
+Sleep 1.5s
 
-Type "git apply $XDG_STATE_HOME/dev-harness/$RUN_ID/fixes/*/fix.patch && git diff"
+Ctrl+L
+Type "git apply $RUNS/$RUN_ID/fixes/*/fix.patch && git diff"
 Enter
-Sleep 5.5s
+Wait /demo-app \$/
+Sleep 4s
 
+Ctrl+L
 Type "harness review --follow-up $RUN_ID --no-triage"
 Enter
-Sleep 5s
+Wait /demo-app \$/
+Sleep 1s
 
-Type "sed -n '1,15p' $(ls -td $XDG_STATE_HOME/dev-harness/* | head -n 1)/review.md"
+Type "head -n 9 $(ls -td $RUNS/* | head -1)/review.md | python -m rich.markdown -"
 Enter
-Sleep 6s
+Wait /demo-app \$/
+Sleep 4s

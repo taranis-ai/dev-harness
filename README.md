@@ -101,15 +101,17 @@ flowchart LR
 
 ### Demos
 
-**1. PR review (`harness review --pr`) and interactive publishing (`harness publish last`):**
+**1. Review open PR threads and create a pending GitHub review**
 
-![PR review and interactive publish demo](docs/demo/review-publish.gif)
+![harness review --pr identifies one open bug and one addressed thread. The user confirms a pending review with harness publish last.](docs/demo/review-publish.gif)
 
-**2. Isolated fix (`harness fix`), applying the patch, and follow-up verification (`harness review --follow-up`):**
+**2. Apply an isolated fix and verify it with a follow-up review**
 
-![Isolated fix and follow-up demo](docs/demo/fix-followup.gif)
+![harness fix generates a patch to reject expired sessions. After git apply, harness review --follow-up marks the finding addressed.](docs/demo/fix-followup.gif)
 
-*(To regenerate these demos locally with [VHS](https://github.com/charmbracelet/vhs), run `vhs docs/demo/review.tape` and `vhs docs/demo/fix.tape` from the repository root.)*
+Both demos run the CLI with simulated GitHub and provider responses.
+To record them with [VHS](https://github.com/charmbracelet/vhs) and FFmpeg,
+run `uv sync`, then `vhs docs/demo/review.tape` and `vhs docs/demo/fix.tape` from the repository root.
 
 ### Installation & shell setup
 
