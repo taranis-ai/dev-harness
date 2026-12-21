@@ -20,6 +20,8 @@ import typer
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 from langgraph.graph import StateGraph, START, END
+from rich.console import Console
+from rich.progress import Progress, SpinnerColumn, TimeElapsedColumn
 
 from harness.checkpoints import (
     Checkpoint, ReviewRun, load_checkpoint, locked_run, outstanding_findings, save_result, save_triage,
@@ -570,15 +572,19 @@ def run_review(cwd, run, settings, profile, workflow, run_dir=None, *, resume_fr
         if pending:
             typer.echo(f'Running {len(pending)} agents in parallel.')
             graph = StateGraph(ReviewState)
+            progress = agent_progress()
             for role in pending:
                 def execute(state, role=role):
-                    result = run_role(role, providers[role], prompts[role], cwd, settings.timeout,
-                                      run_dir, github_blob_url, len(run.previous.get(role, [])), pr=run.pr)
+                    result = run_role(
+                        role, providers[role], prompts[role], cwd, settings.timeout, run_dir, github_blob_url,
+                        len(run.previous.get(role, [])), pr=run.pr, progress=progress,
+                    )
                     return {'reports': [result]}
                 graph.add_node(role, execute)
                 graph.add_edge(START, role)
                 graph.add_edge(role, END)
-            reports.extend(graph.compile().invoke(ReviewState(reports=[]))['reports'])
+            with progress:
+                reports.extend(graph.compile().invoke(ReviewState(reports=[]))['reports'])
 
         triage_result = None
         if triage_role and all(result.ok for result in reports):
@@ -657,20 +663,36 @@ def write_markdown(path: Path, body: str, pr: int | None):
     path.write_text(body, encoding='utf-8')
 
 
-def run_role(role, provider, prompt, cwd, timeout, run_dir, github_blob_url, previous_count, *, pr):
+def agent_progress():
+    return Progress(
+        SpinnerColumn(), '{task.description}', TimeElapsedColumn(), console=Console(highlight=False),
+        transient=True, redirect_stdout=False, redirect_stderr=False, disable=not sys.stdout.isatty(),
+    )
+
+
+def run_provider(role, provider, prompt, cwd, timeout, *, progress, access='read-only'):
+    task = progress.add_task(f'Running {role}', total=None)
+    try:
+        result = subprocess.run(
+            command(*provider, access=access), cwd=cwd, text=True, input=prompt, capture_output=True, timeout=timeout,
+        )
+        if result.returncode:
+            return result.stdout + '\nERROR:\n' + result.stderr, False
+        return result.stdout, True
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return str(exc), False
+    finally:
+        progress.remove_task(task)
+        progress.refresh()
+
+
+def run_role(role, provider, prompt, cwd, timeout, run_dir, github_blob_url, previous_count, *, pr, progress):
     selected, model, daybreak = provider
     label = f'{selected}, model {model}' if model else selected
     if daybreak:
         label += ', Daybreak Blue'
-    typer.echo(f'{role}: started ({label})')
-    try:
-        result = subprocess.run(
-            command(selected, model, daybreak), cwd=cwd, text=True, input=prompt, capture_output=True, timeout=timeout,
-        )
-        ok = result.returncode == 0
-        report = result.stdout if ok else result.stdout + '\nERROR:\n' + result.stderr
-    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        report, ok = str(exc), False
+    progress.console.out(f'{role}: started ({label})')
+    report, ok = run_provider(role, provider, prompt, cwd, timeout, progress=progress)
     review = parse_review(report, previous_count) if ok else None
     if review is not None:
         report = render_review(review, github_blob_url=github_blob_url)
@@ -682,7 +704,7 @@ def run_role(role, provider, prompt, cwd, timeout, run_dir, github_blob_url, pre
     checkpoint = ReviewerResult(role=role, provider_label=label, ok=ok, report='' if review else report, review=review)
     save_result(run_dir, checkpoint)
     status = 'finished' if ok else f'failed (see {report_path.name})'
-    typer.echo(f'{role}: {status}')
+    progress.console.out(f'{role}: {status}')
     return checkpoint
 
 
@@ -692,14 +714,8 @@ def run_triage(role, provider, prompt, cwd, timeout, run_dir, finding_count, *, 
     if daybreak:
         label += ', Daybreak Blue'
     typer.echo(f'{role}: started ({label})')
-    try:
-        result = subprocess.run(
-            command(selected, model, daybreak), cwd=cwd, text=True, input=prompt, capture_output=True, timeout=timeout,
-        )
-        ok = result.returncode == 0
-        report = result.stdout if ok else result.stdout + '\nERROR:\n' + result.stderr
-    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        report, ok = str(exc), False
+    with agent_progress() as progress:
+        report, ok = run_provider(role, provider, prompt, cwd, timeout, progress=progress)
     triage = parse_triage(report, finding_count) if ok else None
     if triage is not None:
         filter_issue_drafts(triage, issue_titles)
@@ -1167,7 +1183,8 @@ def fix(
         except subprocess.CalledProcessError:
             pass
 
-    selected_provider, model, daybreak = role_provider(fixer_role, provider or checkpoint.run.provider, settings)
+    fixer_provider = role_provider(fixer_role, provider or checkpoint.run.provider, settings)
+    selected_provider, model, _ = fixer_provider
     access = 'workspace-write-exec' if allow_shell else 'workspace-write'
     label = f'{selected_provider}, model {model}' if model else selected_provider
     label += ', shell enabled' if allow_shell else ', file edits only'
@@ -1199,15 +1216,10 @@ def fix(
     typer.echo(f'{fixer_role}: started ({label}) for {len(assigned)} finding(s)')
     try:
         with worktree_ctx as worktree:
-            try:
-                proc = subprocess.run(
-                    command(selected_provider, model, daybreak, access=access),
-                    cwd=worktree, text=True, input=prompt, capture_output=True, timeout=settings.timeout,
+            with agent_progress() as progress:
+                raw_report, ok = run_provider(
+                    fixer_role, fixer_provider, prompt, worktree, settings.timeout, progress=progress, access=access,
                 )
-                ok = proc.returncode == 0
-                raw_report = proc.stdout if ok else proc.stdout + '\nERROR:\n' + proc.stderr
-            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-                raw_report, ok = str(exc), False
 
             untracked = git(worktree, 'ls-files', '--others', '--exclude-standard').splitlines()
             if untracked:

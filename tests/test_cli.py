@@ -19,6 +19,26 @@ def skill_role(prompt):
     pytest.fail('Provider prompt did not start with the body of a standalone skill.')
 
 
+@pytest.mark.parametrize('terminal', [True, False])
+def test_reviewer_progress_is_terminal_only_and_stops_on_timeout(monkeypatch, capsys, tmp_path, terminal):
+    def timeout(args, **kwargs):
+        raise subprocess.TimeoutExpired(args, kwargs['timeout'])
+
+    monkeypatch.setenv('TERM', 'xterm')
+    monkeypatch.setattr(sys.stdout, 'isatty', lambda: terminal)
+    monkeypatch.setattr(subprocess, 'run', timeout)
+    (tmp_path / 'checkpoints').mkdir()
+    with cli.agent_progress() as progress:
+        cli.run_role(
+            'reviewer', ('codex', None, False), 'prompt', tmp_path, 30, tmp_path, '', 0, pr=None, progress=progress,
+        )
+
+    before, failure, after = capsys.readouterr().out.partition('reviewer: failed (see reviewer.md)')
+    assert failure
+    assert ('Running reviewer' in before) == terminal
+    assert 'Running reviewer' not in after
+
+
 @pytest.mark.parametrize(('security_provider', 'security_model', 'provider_override'), [
     ('claude', 'sonnet', ''), ('claude', 'sonnet', 'codex'), ('agy', 'gemini-example', ''),
 ])
@@ -202,7 +222,7 @@ sys.exit({provider_exit})
     monkeypatch.setattr(cli, 'STATE', state)
     monkeypatch.setattr(cli, 'fetch_pr_discussion', fake_discussion)
     monkeypatch.setattr(cli, 'fetch_pr_diff_ranges', lambda repository, pr, head: {filename: [(1, 1)]})
-    monkeypatch.setattr(cli, 'command', lambda provider, model, daybreak: [sys.executable, '-c', provider_script])
+    monkeypatch.setattr(cli, 'command', lambda provider, model, daybreak, access: [sys.executable, '-c', provider_script])
 
     notifications = []
     real_run = subprocess.run
@@ -319,7 +339,7 @@ if 'Check each numbered previous finding' in prompt:
     reply['assessments'] = [{'number': i, 'status': 'addressed', 'evidence': 'The header was restored.'} for i in (1, 2)]
 print(json.dumps(reply))
 '''
-        monkeypatch.setattr(cli, 'command', lambda provider, model, daybreak: [sys.executable, '-c', follow_up_provider])
+        monkeypatch.setattr(cli, 'command', lambda provider, model, daybreak, access: [sys.executable, '-c', follow_up_provider])
         follow_up = CliRunner().invoke(cli.app, ['review', '--follow-up', run_dir.name, '--no-triage'])
         assert follow_up.exit_code == 0, follow_up.output
         child, = set(state.iterdir()) - {run_dir}
